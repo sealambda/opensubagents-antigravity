@@ -1,0 +1,13 @@
+OpenCode brand assets
+
+OpenCode and the OpenCode logo are trademarks of Anomaly Innovations, Inc.
+
+The OpenCode logos and badges in this project are not licensed under the Mozilla Public License 2.0
+or any other open source license. They remain the property of Anomaly Innovations, Inc. and are used
+under the OpenCode brand guidelines:
+
+https://opencode.ai/brand
+
+Their use only states that this project works with OpenCode. It does not mean that Anomaly
+Innovations, Inc. endorses or sponsors this project. If you redistribute or modify this project,
+follow those guidelines or remove the assets.

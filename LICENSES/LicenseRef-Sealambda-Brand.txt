@@ -1,0 +1,9 @@
+Sealambda brand assets
+
+The Sealambda name and logo are trademarks of Sealambda. All brand rights are reserved.
+
+The Sealambda marks in this project are not licensed under the Mozilla Public License 2.0 or any
+other open source license. You may redistribute them unmodified as part of this project. Any other
+use, including in a modified version presented as your own, needs permission from Sealambda:
+
+https://www.sealambda.com/

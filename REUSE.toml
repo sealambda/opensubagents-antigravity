@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MPL-2.0
+# REUSE 3.3: https://reuse.software/spec-3.3/#reusetoml. Only the last table matching a file applies.
+version = 1
+
+# Source files carry their own SPDX license header; this table adds their copyright.
+[[annotations]]
+path = "**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "OpenSubagents Contributors"
+
+# First-party documentation, configuration, markup and styles.
+[[annotations]]
+path = [
+    ".github/**",
+    ".gitignore",
+    ".htmlhintrc",
+    ".node-version",
+    ".stylelintrc.json",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "README.md",
+    "REUSE.toml",
+    "SECURITY.md",
+    "assets/lockup-sep-*.svg",
+    "biome.json",
+    "mcp_config.json",
+    "package.json",
+    "plugin.json",
+    "pnpm-lock.yaml",
+    "renovate.json",
+    "skills/**",
+    "src/ui/app.html",
+    "src/ui/styles.css",
+    "tsconfig.json",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "OpenSubagents Contributors"
+SPDX-License-Identifier = "MPL-2.0"
+
+[[annotations]]
+path = "CODE_OF_CONDUCT.md"
+precedence = "override"
+SPDX-FileCopyrightText = "Organization for Ethical Source (Contributor Covenant 3.0), adapted by OpenSubagents Contributors"
+SPDX-License-Identifier = "CC-BY-SA-4.0"
+
+[[annotations]]
+path = ["assets/logo.svg", "assets/opencode-*.svg"]
+precedence = "override"
+SPDX-FileCopyrightText = "Anomaly Innovations, Inc."
+SPDX-License-Identifier = "LicenseRef-OpenCode-Brand"
+
+[[annotations]]
+path = "assets/sealambda-*.svg"
+precedence = "override"
+SPDX-FileCopyrightText = "Sealambda"
+SPDX-License-Identifier = "LicenseRef-Sealambda-Brand"

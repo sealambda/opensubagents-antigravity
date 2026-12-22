@@ -1,0 +1,17 @@
+{
+  "name": "opensubagents",
+  "displayName": "OpenSubagents for Antigravity",
+  "version": "1.0.0",
+  "description": "Delegate coding, review, and parallel research tasks to any OpenCode v2 model with live tool-call timelines, diffs, and background task wakeup.",
+  "author": "Sealambda",
+  "license": "MPL-2.0",
+  "homepage": "https://github.com/sealambda/opensubagents-antigravity",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/sealambda/opensubagents-antigravity",
+  "keywords": ["opencode", "subagents", "mcp", "multi-model", "code-review", "delegation"],
+  "suggestedPrompts": [
+    "Have two OpenCode models audit this repository for security bugs in parallel, then compare their findings",
+    "Show my OpenCode subagent sessions: which are still running, which wait on my approval, and what changed",
+    "Delegate a read-only architecture review of this project and summarize the top three risks with file references"
+  ]
+}

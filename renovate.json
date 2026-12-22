@@ -1,0 +1,39 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "labels": ["dependencies"],
+  "rangeStrategy": "bump",
+  "minimumReleaseAge": "3 days",
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": false
+  },
+  "packageRules": [
+    {
+      "description": "Group non-major npm updates and auto-merge when CI passes",
+      "matchManagers": ["npm"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "matchPackageNames": ["!@opencode/client", "!effect"],
+      "groupName": "all non-major dependencies",
+      "groupSlug": "all-minor-patch",
+      "automerge": true,
+      "automergeType": "pr"
+    },
+    {
+      "description": "Review @opencode/client (experimental upstream HTTP API) and effect together, so one Effect copy is bundled",
+      "matchPackageNames": ["@opencode/client", "effect"],
+      "groupName": "opencode and effect",
+      "automerge": false
+    },
+    {
+      "description": "Keep major updates as manual PRs for breaking-change review",
+      "matchUpdateTypes": ["major"],
+      "automerge": false
+    },
+    {
+      "description": "Require human review for every workflow change, including action digests",
+      "matchManagers": ["github-actions"],
+      "automerge": false
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "name": "opensubagents-antigravity",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Antigravity plugin for delegating live observable subagents to OpenCode v2",
+  "license": "MPL-2.0",
+  "type": "module",
+  "packageManager": "pnpm@12.9.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sealambda/opensubagents-antigravity"
+  },
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "build": "pnpm run build:server && pnpm run build:ui",
+    "stage": "node scripts/stage-plugin.mjs",
+    "verify": "node scripts/verify-release.mjs",
+    "build:server": "tsdown",
+    "build:ui": "vite build",
+    "typecheck": "tsc --noEmit",
+    "lint:biome": "biome check .",
+    "lint:css": "stylelint \"src/ui/**/*.css\"",
+    "lint:html": "htmlhint \"src/ui/**/*.html\"",
+    "lint": "pnpm run lint:biome && pnpm run lint:css && pnpm run lint:html",
+    "format": "biome check --write .",
+    "test": "vitest run",
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run test && pnpm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@opencode/client": "^2.6.6",
+    "effect": "4.1.0",
+    "marked": "^18.4.2",
+    "preact": "^11.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.12",
+    "happy-dom": "^21.0.4",
+    "htmlhint": "^1.9.2",
+    "stylelint": "^18.2.0",
+    "stylelint-config-standard": "^41.1.0",
+    "tailwindcss": "^4.3.5",
+    "tsdown": "^0.23.11",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5",
+    "vite-plugin-singlefile": "^2.3.4",
+    "vitest": "^5.1.2"
+  }
+}

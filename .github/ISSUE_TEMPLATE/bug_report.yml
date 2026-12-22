@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: MPL-2.0
+name: Bug report
+description: Report something that does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report a vulnerability here. Follow the [security policy](https://github.com/sealambda/opensubagents-antigravity/blob/main/SECURITY.md).
+
+        Remove tokens, session secrets, local paths, and private code before you submit.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - MCP server & tools
+        - OpenCode v2 gateway & SSE
+        - Desktop MCP App UI & accessibility
+        - Packaging, CI & skill
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: A minimal, sanitized reproduction from a clean state. Do not include private code, secrets, or proprietary prompts.
+      placeholder: |
+        1.
+        2.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and observed behavior
+      description: What you expected, then what happened.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Plugin version or commit
+      placeholder: 1.0.0, or the output of `git rev-parse --short HEAD`
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: Antigravity Desktop or `agy` CLI version, OpenCode version, and operating system.
+      placeholder: Antigravity Desktop 2.34.0, OpenCode 2.6.6, macOS on Apple Silicon
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The error or the failing command's output. Remove secrets first.
+      render: shell
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: |
+        Set `OPENSUBAGENTS_ANTIGRAVITY_LOG_LEVEL=debug` in the server environment (for example in `mcp_config.json` `env`), restart the server, reproduce, and copy its `stderr` lines. Share only the relevant lines and redact local paths, tokens, and session IDs. Do not paste full transcripts or browser console dumps. Set the level back to `info` afterward. See [Diagnostics](https://github.com/sealambda/opensubagents-antigravity#diagnostics).
+      render: shell
+  - type: input
+    id: ai
+    attributes:
+      label: AI assistance
+      description: If an AI tool helped find or write this report, name the tool and model. See the [policy](https://github.com/sealambda/opensubagents-antigravity/blob/main/CONTRIBUTING.md#ai-assistance).
+      placeholder: "Assisted-by: <tool> (<model>)"

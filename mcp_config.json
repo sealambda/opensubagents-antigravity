@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "oc": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/server.mjs"],
+      "timeoutSeconds": 3600,
+      "tools": {
+        "start": { "eager": true, "background": "off" },
+        "wait": { "eager": true, "background": "always" }
+      }
+    }
+  }
+}

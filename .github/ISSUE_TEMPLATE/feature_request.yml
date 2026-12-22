@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MPL-2.0
+name: Feature or change request
+description: Ask for a new feature, or for a change to existing behavior.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - MCP server & tools
+        - OpenCode v2 gateway & SSE
+        - Desktop MCP App UI & accessibility
+        - Packaging, CI & skill
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Why
+      description: The problem or the need. Say who has it and what it costs.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: The smallest change that solves it, and how to verify it.
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Invariants
+      description: Which invariant in AGENTS.md this touches, if any.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Other ways to solve the problem, and why you did not choose them.
+  - type: input
+    id: ai
+    attributes:
+      label: AI assistance
+      description: If an AI tool helped write this request, name the tool and model. See the [policy](https://github.com/sealambda/opensubagents-antigravity/blob/main/CONTRIBUTING.md#ai-assistance).
+      placeholder: "Assisted-by: <tool> (<model>)"
