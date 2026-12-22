@@ -2,16 +2,16 @@
   <title>OpenSubagents</title>
   <!--
     Modifiable vector source of truth for the OpenSubagents icon (480x480, 10% transparent padding).
-    Palette: Sealambda Design System v13 (dark theme)
-      Tile surface:      ramp.neutral.100 (#161616)
-      Tile border:       ramp.neutral.80  (#393939)
-      Orchestrator disc: ramp.neutral.0   (#ffffff)
-      Outer lanes:       ramp.neutral.30  (#c6c6c6)
-      Center lane:       ramp.brand.50    (#fa4d56)
+    Palette: Sealambda Branded House V3 — Palette A (Swiss Bauhaus Crimson & Deep Oxblood)
+      Tile surface:      surface/inverse (#2C0C10)
+      Orchestrator disc: logo/base       (#FAF8F6)
+      Outer lanes:       logo/top        (#B5969A)
+      Center lane:       logo/accent     (#E85D65)
+    Tile corner radius (rx=72 on 384x384 = 18.75%) matches Sealambda web/icon (96 on 512).
   -->
-  <rect x="48" y="48" width="384" height="384" rx="88" fill="#161616" stroke="#393939" stroke-width="10"/>
-  <path d="M236 110V370A130 130 0 0 1 236 110Z" fill="#ffffff"/>
-  <path d="M276 110H316A30 30 0 0 1 316 170H276Z" fill="#c6c6c6"/>
-  <path d="M276 210H356A30 30 0 0 1 356 270H276Z" fill="#fa4d56"/>
-  <path d="M276 310H316A30 30 0 0 1 316 370H276Z" fill="#c6c6c6"/>
+  <rect x="48" y="48" width="384" height="384" rx="72" fill="#2C0C10"/>
+  <path d="M236 110V370A130 130 0 0 1 236 110Z" fill="#FAF8F6"/>
+  <path d="M276 110H316A30 30 0 0 1 316 170H276Z" fill="#B5969A"/>
+  <path d="M276 210H356A30 30 0 0 1 356 270H276Z" fill="#E85D65"/>
+  <path d="M276 310H316A30 30 0 0 1 316 370H276Z" fill="#B5969A"/>
 </svg>

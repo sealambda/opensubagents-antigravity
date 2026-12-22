@@ -251,9 +251,10 @@ First-party code is under the [Mozilla Public License 2.0](LICENSE).
   generates it.
 
 - **Brand assets and raster exports:** [`assets/logo.svg`](assets/logo.svg) is the single modifiable
-  vector source of truth for the OpenSubagents icon (built with Sealambda Design System v13 colors).
-  Run `pnpm run export:logo` to generate transparent PNGs (`128`–`1024 px`) and a flattened
-  `1024 px` JPEG in `dist-assets/` without committing binary assets.
+  vector source of truth for the OpenSubagents icon (built with Sealambda Branded House V3 Palette A
+  colors: Deep Oxblood `#2C0C10`, Warm Paper `#FAF8F6`, Inverse Pewter `#B5969A`, and Inverse Coral
+  `#E85D65`). Run `pnpm run export:logo` to generate transparent PNGs (`128`–`1024 px`) and a
+  flattened `1024 px` JPEG in `dist-assets/` without committing binary assets.
 
 This project is an independent Sealambda integration and is not affiliated with, sponsored by, or
 endorsed by Anomaly. The OpenSubagents icon and Sealambda marks are Sealambda brand assets

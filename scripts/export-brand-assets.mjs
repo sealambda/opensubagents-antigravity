@@ -12,7 +12,7 @@ const outDir = path.join(root, "dist-assets");
 
 const PNG_SIZES = [128, 256, 512, 1024];
 const JPEG_SIZE = 1024;
-const JPEG_BACKGROUND = "#161616";
+const JPEG_BACKGROUND = "#2C0C10";
 
 function hasCommand(command) {
   return spawnSync(command, ["--version"], { stdio: "ignore" }).status === 0;
