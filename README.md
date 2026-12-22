@@ -53,14 +53,15 @@ flowchart LR
     SRV -- "HTTP + SSE" --> OC["OpenCode v2 shared service<br/>(sessions, models, permissions)"]
 ```
 
-| Path               | Role                                                              |
-| :----------------- | :---------------------------------------------------------------- |
-| `src/server/`      | Effect MCP server: the four tools and the OpenCode gateway        |
-| `src/ui/`          | Preact MCP App, styled with the host's theme variables            |
-| `src/shared/`      | Wire schemas (defined once), service contracts, and constants     |
-| `skills/delegate/` | [The delegation protocol](skills/delegate/SKILL.md) for the agent |
-| `scripts/`         | Plugin staging, release checks, and the packaged-server test      |
-| `tests/`           | Server, gateway, and UI tests that run without network access     |
+| Path               | Role                                                                                   |
+| :----------------- | :------------------------------------------------------------------------------------- |
+| `src/server/`      | Effect MCP server: the four tools and the OpenCode gateway                             |
+| `src/ui/`          | Preact MCP App, styled with the host's theme variables                                 |
+| `src/shared/`      | Wire schemas (defined once), service contracts, and constants                          |
+| `skills/delegate/` | [The delegation protocol](skills/delegate/SKILL.md) for the agent                      |
+| `assets/`          | Vector source of truth ([`assets/logo.svg`](assets/logo.svg)) and partner lockup marks |
+| `scripts/`         | Plugin staging, release checks, icon raster export, and the packaged-server test       |
+| `tests/`           | Server, gateway, and UI tests that run without network access                          |
 
 ## Quickstart
 
@@ -249,6 +250,13 @@ First-party code is under the [Mozilla Public License 2.0](LICENSE).
   [`scripts/stage-plugin.mjs`](https://github.com/sealambda/opensubagents-antigravity/blob/main/scripts/stage-plugin.mjs)
   generates it.
 
+- **Brand assets and raster exports:** [`assets/logo.svg`](assets/logo.svg) is the single modifiable
+  vector source of truth for the OpenSubagents icon (built with Sealambda Design System v13 colors).
+  Run `pnpm run export:logo` to generate transparent PNGs (`128`–`1024 px`) and a flattened
+  `1024 px` JPEG in `dist-assets/` without committing binary assets.
+
 This project is an independent Sealambda integration and is not affiliated with, sponsored by, or
-endorsed by Anomaly. OpenCode and the OpenCode logo are trademarks of Anomaly Innovations, Inc., and
-the logo is used under the [OpenCode brand guidelines](https://opencode.ai/brand).
+endorsed by Anomaly. The OpenSubagents icon and Sealambda marks are Sealambda brand assets
+(`LicenseRef-Sealambda-Brand`). OpenCode and the OpenCode logo are trademarks of Anomaly
+Innovations, Inc., used only in the horizontal `OpenCode × Sealambda` partner lockups under the
+[OpenCode brand guidelines](https://opencode.ai/brand).
