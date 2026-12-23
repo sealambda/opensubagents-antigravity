@@ -1,6 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 25 25" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" width="500" height="500" viewBox="0 0 500 500" fill="none" role="img">
   <title>Sealambda</title>
-  <path fill="#c6c6c6" d="M13 0H25V12H13A6 6 0 0 1 13 0Z"/>
-  <path fill="#ffffff" d="M0 13H12A6 6 0 0 1 12 25H0Z"/>
-  <path fill="#ffb3b8" d="M19 13A6 6 0 0 1 19 25Z"/>
+  <g id="MarkShape">
+    <path id="TopBar" d="M140 120C140 53.7258 193.726 0 260 0H500V240H260C193.726 240 140 186.274 140 120Z" fill="#B5969A"/>
+    <path id="BottomBar" d="M0 260H240C306.274 260 360 313.726 360 380C360 446.274 306.274 500 240 500H0V260Z" fill="#FAF8F6"/>
+    <path id="AccentSemicircle" d="M380 260C446.274 260 500 313.726 500 380C500 446.274 446.274 500 380 500V260Z" fill="#E85D65"/>
+  </g>
 </svg>

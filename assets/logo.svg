@@ -1,6 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="450" height="450" viewBox="-45 -45 450 450" fill="none" role="img">
-  <title>OpenCode</title>
-  <rect width="360" height="360" fill="#0c0c0c"/>
-  <path d="M220 240H140V160H220V240Z" fill="#4B4B4B"/>
-  <path d="M220 120H140V240H220V120ZM260 280H100V80H260V280Z" fill="#EEEEEE"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480" viewBox="0 0 480 480" fill="none" role="img">
+  <title>OpenSubagents</title>
+  <!--
+    Modifiable vector source of truth for the OpenSubagents icon (480x480, 10% transparent padding).
+    Palette: Sealambda Branded House V3 — Palette A (Swiss Bauhaus Crimson & Deep Oxblood)
+      Tile surface:      surface/inverse (#2C0C10)
+      Orchestrator disc: logo/base       (#FAF8F6)
+      Outer lanes:       logo/top        (#B5969A)
+      Center lane:       logo/accent     (#E85D65)
+    Tile corner radius (rx=72 on 384x384 = 18.75%) matches Sealambda web/icon (96 on 512).
+  -->
+  <rect x="48" y="48" width="384" height="384" rx="72" fill="#2C0C10"/>
+  <path d="M236 110V370A130 130 0 0 1 236 110Z" fill="#FAF8F6"/>
+  <path d="M276 110H316A30 30 0 0 1 316 170H276Z" fill="#B5969A"/>
+  <path d="M276 210H356A30 30 0 0 1 356 270H276Z" fill="#E85D65"/>
+  <path d="M276 310H316A30 30 0 0 1 316 370H276Z" fill="#B5969A"/>
 </svg>

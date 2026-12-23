@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/opencode-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/opencode-logo-light.svg"><img alt="OpenCode" src="assets/opencode-logo-light.svg" width="20" height="25"></picture></a><picture><source media="(prefers-color-scheme: dark)" srcset="assets/lockup-sep-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/lockup-sep-light.svg"><img alt="×" src="assets/lockup-sep-light.svg" width="38" height="25"></picture><a href="https://www.sealambda.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/sealambda-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/sealambda-logo-light.svg"><img alt="Sealambda" src="assets/sealambda-logo-light.svg" width="25" height="25"></picture></a>
+  <img alt="OpenSubagents for Antigravity" src="assets/logo.svg" width="80" height="80">
 </p>
 
 <h1 align="center">OpenSubagents for Antigravity</h1>
@@ -14,6 +14,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: MPL-2.0" src="https://img.shields.io/badge/license-MPL--2.0-blue" height="20"></a>
   <a href="https://github.com/sealambda/opensubagents-antigravity/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/sealambda/opensubagents-antigravity/actions/workflows/ci.yml/badge.svg?branch=main" height="20"></a>
+  <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-works-with-a-dark-20.svg"><source media="(prefers-color-scheme: light)" srcset="https://opencode.ai/brand/badges/opencode-works-with-a-light-20.svg"><img alt="Works with OpenCode" src="https://opencode.ai/brand/badges/opencode-works-with-a-light-20.svg" height="20"></picture></a>
 </p>
 
 <p align="center">
@@ -29,7 +30,7 @@
 > [!NOTE]
 > Version `1.0.0`. Built for [Antigravity](https://antigravity.google) Desktop `2.34+` or
 > the `agy` CLI, and [OpenCode](https://opencode.ai) `2.6.6+`, on Node.js 26 LTS. An independent
-> Sealambda integration, not an official OpenCode product.
+> Sealambda integration, not affiliated with or endorsed by Google LLC or Anomaly Innovations, Inc.
 
 ## What it guarantees
 
@@ -53,14 +54,15 @@ flowchart LR
     SRV -- "HTTP + SSE" --> OC["OpenCode v2 shared service<br/>(sessions, models, permissions)"]
 ```
 
-| Path               | Role                                                              |
-| :----------------- | :---------------------------------------------------------------- |
-| `src/server/`      | Effect MCP server: the four tools and the OpenCode gateway        |
-| `src/ui/`          | Preact MCP App, styled with the host's theme variables            |
-| `src/shared/`      | Wire schemas (defined once), service contracts, and constants     |
-| `skills/delegate/` | [The delegation protocol](skills/delegate/SKILL.md) for the agent |
-| `scripts/`         | Plugin staging, release checks, and the packaged-server test      |
-| `tests/`           | Server, gateway, and UI tests that run without network access     |
+| Path               | Role                                                                                   |
+| :----------------- | :------------------------------------------------------------------------------------- |
+| `src/server/`      | Effect MCP server: the four tools and the OpenCode gateway                             |
+| `src/ui/`          | Preact MCP App, styled with the host's theme variables                                 |
+| `src/shared/`      | Wire schemas (defined once), service contracts, and constants                          |
+| `skills/delegate/` | [The delegation protocol](skills/delegate/SKILL.md) for the agent                      |
+| `assets/`          | Vector source of truth ([`assets/logo.svg`](assets/logo.svg)) and partner lockup marks |
+| `scripts/`         | Plugin staging, release checks, icon raster export, and the packaged-server test       |
+| `tests/`           | Server, gateway, and UI tests that run without network access                          |
 
 ## Quickstart
 
@@ -249,6 +251,15 @@ First-party code is under the [Mozilla Public License 2.0](LICENSE).
   [`scripts/stage-plugin.mjs`](https://github.com/sealambda/opensubagents-antigravity/blob/main/scripts/stage-plugin.mjs)
   generates it.
 
+- **Brand assets and raster exports:** [`assets/logo.svg`](assets/logo.svg) is the single modifiable
+  vector source of truth for the OpenSubagents icon (built with Sealambda Branded House V3 Palette A
+  colors: Deep Oxblood `#2C0C10`, Warm Paper `#FAF8F6`, Inverse Pewter `#B5969A`, and Inverse Coral
+  `#E85D65`). Run `pnpm run export:logo` to generate transparent PNGs (`128`–`1024 px`) and a
+  flattened `1024 px` JPEG in `dist-assets/` without committing binary assets.
+
 This project is an independent Sealambda integration and is not affiliated with, sponsored by, or
-endorsed by Anomaly. OpenCode and the OpenCode logo are trademarks of Anomaly Innovations, Inc., and
-the logo is used under the [OpenCode brand guidelines](https://opencode.ai/brand).
+endorsed by Google LLC or Anomaly Innovations, Inc. Google Antigravity is a trademark of Google LLC.
+The OpenSubagents icon and Sealambda marks are Sealambda brand assets (`LicenseRef-Sealambda-Brand`).
+OpenCode and the OpenCode logo are trademarks of Anomaly Innovations, Inc., used in the in-app
+`OpenCode × Sealambda` partner lockup and the README `Works with OpenCode` badge under the
+[OpenCode brand guidelines](https://opencode.ai/brand).

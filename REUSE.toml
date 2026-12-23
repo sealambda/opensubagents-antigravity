@@ -21,7 +21,6 @@ path = [
     "README.md",
     "REUSE.toml",
     "SECURITY.md",
-    "assets/lockup-sep-*.svg",
     "biome.json",
     "mcp_config.json",
     "package.json",
@@ -44,13 +43,13 @@ SPDX-FileCopyrightText = "Organization for Ethical Source (Contributor Covenant 
 SPDX-License-Identifier = "CC-BY-SA-4.0"
 
 [[annotations]]
-path = ["assets/logo.svg", "assets/opencode-*.svg"]
+path = "assets/opencode-*.svg"
 precedence = "override"
 SPDX-FileCopyrightText = "Anomaly Innovations, Inc."
 SPDX-License-Identifier = "LicenseRef-OpenCode-Brand"
 
 [[annotations]]
-path = "assets/sealambda-*.svg"
+path = ["assets/logo.svg", "assets/sealambda-*.svg"]
 precedence = "override"
 SPDX-FileCopyrightText = "Sealambda"
 SPDX-License-Identifier = "LicenseRef-Sealambda-Brand"

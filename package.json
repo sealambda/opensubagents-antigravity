@@ -17,6 +17,7 @@
     "build": "pnpm run build:server && pnpm run build:ui",
     "stage": "node scripts/stage-plugin.mjs",
     "verify": "node scripts/verify-release.mjs",
+    "export:logo": "node scripts/export-brand-assets.mjs",
     "build:server": "tsdown",
     "build:ui": "vite build",
     "typecheck": "tsc --noEmit",
