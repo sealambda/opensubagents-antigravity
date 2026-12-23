@@ -21,7 +21,6 @@ path = [
     "README.md",
     "REUSE.toml",
     "SECURITY.md",
-    "assets/lockup-sep-*.svg",
     "biome.json",
     "mcp_config.json",
     "package.json",
