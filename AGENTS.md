@@ -37,13 +37,4 @@ This page lists what a change must not break.
 
 ## Verify
 
-```sh
-pnpm install --frozen-lockfile
-pnpm run check
-pnpm run stage
-pnpm run verify
-reuse lint
-agy plugin validate --strict dist-plugin
-```
-
-Use `pnpm` alone.
+Follow [Setup](CONTRIBUTING.md#setup) and [Verify](CONTRIBUTING.md#verify). Use `pnpm` alone.

@@ -41,6 +41,9 @@ reuse lint                                # REUSE 3.3 compliance
 agy plugin validate --strict dist-plugin  # validate the packaged plugin
 ```
 
+CI runs every command except the last on each pull request. Run `agy plugin validate` locally when
+you change `plugin.json`, `mcp_config.json`, `skills/`, or `scripts/stage-plugin.mjs`.
+
 `reuse` is the [REUSE helper tool](https://github.com/fsfe/reuse-tool). `pnpm run format` applies
 Biome formatting. Tests run without network access.
 
@@ -69,25 +72,31 @@ Signed-off-by: Your Name <you@example.com>
 
 - **Disclose AI help** with the `Assisted-by: <tool> (<model>)` trailer. Never name an AI in
   `Co-authored-by`.
-- **Never use `--no-verify`.** If a hook refuses a commit, fix the cause.
 
 ## Pull requests
 
 - **One pull request is one change.** Target 200 to 400 changed lines. The hard ceiling is 1,000;
   split a larger change into several pull requests.
-- **The title is a Conventional Commit.** It becomes the commit subject on `main`.
-- **Open it as a draft** and fill in the template. Mark it ready when every command under
-  [Verify](#verify) passes. Paste each command's output and exit code into the description.
+- **The title and description become the squash commit on `main`.** Write the title as a
+  Conventional Commit, keep the description concise for `git log`, and delete template comments. If
+  an AI tool helped, end the description with `Assisted-by: <tool> (<model>)` (do not repeat
+  `Signed-off-by` in the description; GitHub carries it from your commits and web sign-off).
+- **Open it as a draft** and fill in the template. Mark it ready when CI passes and you have run any
+  applicable local checks under [Verify](#verify). Do not paste CI output: GitHub Checks is the
+  record. Under `Verification`, report only checks CI does not run and anything you could not test.
 - Add a test for changed behavior, and update `README.md` and `skills/delegate/SKILL.md` when tool
   behavior changes.
 - Keep the version in `package.json` and `plugin.json` identical.
 - Pin GitHub Actions to a full commit SHA with a version comment.
-- Include screenshots in light and dark themes for UI changes.
+- For UI changes, post light and dark screenshots as a pull request comment so they stay out of
+  `git log`.
 - **Keep private data out** of issues, pull requests, and logs: tokens, session secrets, local paths,
   and private code.
 
-A maintainer reviews the pull request and lands it with **Squash and merge**. Nobody pushes to
-`main`. To undo a landed pull request, revert its commit in a new pull request.
+A maintainer reviews the pull request and lands it with **Squash and merge** (removing any leftover
+template comments and the `## Self-review` checklist, and keeping `Assisted-by` and `Signed-off-by`
+together in the final paragraph so Git parses both trailers). Nobody pushes to `main`. To undo a
+landed pull request, revert its commit in a new pull request.
 
 Renovate is the exception to sign-off and review: it merges its non-major npm updates once CI passes.
 Major updates, `@opencode/client`, `effect`, GitHub Actions, and lockfile maintenance wait for a maintainer.
