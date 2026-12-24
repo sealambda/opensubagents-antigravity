@@ -13,6 +13,8 @@ import {
   type StatusToolOutput,
   type StatusWatchOutput,
 } from "../shared/schema.js";
+import { cleanSessionTitle } from "../shared/title.js";
+import { diffFailedNote } from "./changes.js";
 import type { StopTarget } from "./elements.js";
 import {
   externalUrl,
@@ -49,7 +51,6 @@ import {
 } from "./host.js";
 import {
   type BrandMarks,
-  diffFailedNote,
   type RenderCallbacks,
   type RenderOptions,
   renderInlineCard,
@@ -57,8 +58,9 @@ import {
   renderSidePane,
   unmount,
 } from "./render.js";
-import { groupSessions, type SessionSort } from "./sessions.js";
+import { defaultSession, groupSessions } from "./sessions.js";
 import { createToolLoads } from "./tool-loads.js";
+import { isQueuedPrompt } from "./transcript.js";
 
 export type { HostApp, LiveRegions };
 export { report };
@@ -111,10 +113,20 @@ export function createAppController(
   let scoped = true;
   let sessions: readonly SessionSummary[] | null = null;
   let listVersion: string | null = null;
-  let sort: SessionSort = "activity";
   let completedOpen: boolean | null = null;
   const unseen = new Set<string>();
   let activeOrder: readonly string[] = [];
+  /** Sessions that could not be read because they are gone, never to be opened unasked. */
+  const gone = new Set<string>();
+  /** A narrow pane shows the detail of the selection instead of the list. */
+  let drilledIn = false;
+  /** The selection is the view's own, which neither the reader nor the host asked for. */
+  let autoSelected = false;
+  let turnsOpen = false;
+  let raw = false;
+  /** The prompt of the `start` call that opened this card, and the turn it opened. */
+  let prompt: string | null = null;
+  let promptMessageID: string | null = null;
 
   let selectedSessionID: string | null = null;
   /** The pinned turn; null follows the session's latest one. */
@@ -170,8 +182,10 @@ export function createAppController(
   let tickMs: number | null = null;
   /** Prompts whose Stop is queued or in flight, by `turnKey`. */
   const stoppingTurns = new Set<string>();
-  /** Stops to send one at a time: the host caps the concurrent calls of a view. */
-  const cancelQueue: Cancel[] = [];
+  /** Queued follow-ups whose Withdraw is queued or in flight, by `followUpKey`. */
+  const withdrawing = new Set<string>();
+  /** `cancel` calls to send one at a time: the host caps the concurrent calls of a view. */
+  const cancelQueue: (() => Promise<void>)[] = [];
   let drainingCancels = false;
   /** A message to the agent is on its way to the host. */
   let sending = false;
@@ -187,9 +201,11 @@ export function createAppController(
    * What was announced in this task, so that a later message does not replace an earlier one, and
    * the same news from the list and the pinned turn is said once.
    */
-  let spoken: string[] = [];
+  const spoken: Record<keyof LiveRegions, string[]> = { status: [], alert: [] };
   /** The news in `spoken`, by identity: two sessions can share a title. */
   const announcedKeys = new Set<string>();
+  /** The abnormal state last said of each session, so that one episode is said once. */
+  const episodes = new Map<string, RunState>();
   /** The turn whose Stop error must outlive one move to a newer turn. */
   let stickyStopErrorMessageID: string | null = null;
   /** Counts changes of scope or conversation, to drop answers that belong to an earlier one. */
@@ -197,6 +213,7 @@ export function createAppController(
 
   const callbacks: RenderCallbacks = {
     onStop: stopTurn,
+    onWithdrawQueued: withdrawQueued,
     onRetryDiff: retryDiff,
     onOpenFile: (uri) => void openFile(uri),
     onOpenExternalLink: (url) => void openLink(url),
@@ -208,8 +225,14 @@ export function createAppController(
       includeDiff = false;
       reconnect();
     },
-    onSortChange: (next) => {
-      sort = next;
+    onShowList: showList,
+    onSelectTurn: selectTurn,
+    onToggleTurns: (open) => {
+      turnsOpen = open;
+      render();
+    },
+    onToggleRaw: () => {
+      raw = !raw;
       render();
     },
     onToggleCompleted: (open) => {
@@ -221,18 +244,24 @@ export function createAppController(
   };
 
   function clearSpoken(): void {
-    spoken = [];
+    spoken.status.length = 0;
+    spoken.alert.length = 0;
     announcedKeys.clear();
   }
 
   /** With a `dedupeKey`, the news is its identity; without one, its wording. */
-  function announce(message: string, dedupeKey?: string): void {
+  function announce(
+    message: string,
+    dedupeKey?: string,
+    region: keyof LiveRegions = "status",
+  ): void {
     if (disposed) return;
-    if (dedupeKey === undefined ? spoken.includes(message) : announcedKeys.has(dedupeKey)) return;
+    const said = spoken[region];
+    if (dedupeKey === undefined ? said.includes(message) : announcedKeys.has(dedupeKey)) return;
     if (dedupeKey !== undefined) announcedKeys.add(dedupeKey);
-    if (spoken.length === 0) queueMicrotask(clearSpoken);
-    spoken.push(message);
-    live.status.textContent = spoken.reduce((text, next) => `${text.replace(/\.?$/, ".")} ${next}`);
+    if (spoken.status.length + spoken.alert.length === 0) queueMicrotask(clearSpoken);
+    said.push(message);
+    live[region].textContent = said.reduce((text, next) => `${text.replace(/\.?$/, ".")} ${next}`);
   }
 
   function clearActionError(): void {
@@ -242,6 +271,20 @@ export function createAppController(
 
   function isStopping(detail: StatusDetailOutput): boolean {
     return stoppingTurns.has(detailKey(detail));
+  }
+
+  function followUpKey(sessionID: string, messageID: string): string {
+    return `${sessionID}:${messageID}`;
+  }
+
+  function withdrawingShown(): ReadonlySet<string> {
+    const detail = selectedDetail;
+    if (!detail) return new Set();
+    return new Set(
+      detail.parts.flatMap(({ id }) =>
+        withdrawing.has(followUpKey(detail.sessionID, id)) ? [id] : [],
+      ),
+    );
   }
 
   function draw(focusKey: string | undefined): void {
@@ -258,21 +301,26 @@ export function createAppController(
       diffsSkipped: !includeDiff,
       selectedSessionID,
       toolLoads: toolLoads.copies,
+      withdrawing: withdrawingShown(),
       retryingDiff,
+      pinnedMessageID: selectedMessageID,
+      drilledIn,
+      turnsOpen,
+      raw,
+      prompt:
+        selectedDetail === null || selectedDetail.messageID === promptMessageID ? prompt : null,
     };
     if (mode === "side_pane") {
       const held = new Set<string>();
       if (selectedSessionID !== null) held.add(selectedSessionID);
       if (focusKey?.startsWith("session:")) held.add(focusKey.slice("session:".length));
-      const groups =
-        sessions && groupSessions(sessions, { sort, held, previousActive: activeOrder });
+      const groups = sessions && groupSessions(sessions, { held, previousActive: activeOrder });
       activeOrder = groups?.active.map((session) => session.sessionID) ?? [];
       // By default the completed group does not close over the row the reader is on.
       const holds = groups?.completed.some((session) => held.has(session.sessionID));
       const rail = {
         scoped,
         groups,
-        sort,
         completedOpen: completedOpen ?? (holds || null),
         unseen,
       };
@@ -288,8 +336,10 @@ export function createAppController(
       renderPlaceholder(root, placeholder, callbacks, options);
     }
     if (bannerError !== announcedError) {
+      // Clearing an error must not wipe news that has taken its place.
+      if (bannerError !== null) live.alert.textContent = bannerError;
+      else if (live.alert.textContent === announcedError) live.alert.textContent = "";
       announcedError = bannerError;
-      live.alert.textContent = bannerError ?? "";
     }
   }
 
@@ -300,23 +350,43 @@ export function createAppController(
     const focused = active instanceof HTMLElement && root.contains(active) ? active : null;
     const focusKey = focused?.dataset["focus"];
     draw(focusKey);
-    // Moving or replacing the focused node blurs it.
-    if (focused && document.activeElement !== focused) restoreFocus(focused, focusKey);
+    // Moving or replacing the focused node blurs it. A browser blurs a hidden one only later.
+    if (focused && (document.activeElement !== focused || !isVisible(focused))) {
+      restoreFocus(focused, focusKey);
+    }
     syncTicker();
+  }
+
+  function isVisible(node: HTMLElement): boolean {
+    return node.checkVisibility?.() !== false;
+  }
+
+  /** Opens the closed disclosures around `node`, but not one that it is the summary of. */
+  function reveal(node: HTMLElement): void {
+    let box = node.closest("details");
+    while (box) {
+      if (!box.querySelector(":scope > summary")?.contains(node)) box.open = true;
+      box = box.parentElement?.closest("details") ?? null;
+    }
   }
 
   function restoreFocus(focused: HTMLElement, focusKey: string | undefined): void {
     // The same node, only moved: a live update must not scroll the reader away.
-    if (focused.isConnected) {
+    if (focused.isConnected && isVisible(focused)) {
       focused.focus({ preventScroll: true });
       return;
     }
-    // Its replacement takes over, or else, as for Stop on a finished turn, the turn's title.
-    // Either may be far from where the old node was, and the focused element has to be on screen.
-    const next =
-      [...root.querySelectorAll<HTMLElement>("[data-focus]")].find(
-        (node) => node.dataset["focus"] === focusKey,
-      ) ?? root.querySelector<HTMLElement>("[data-focus-fallback]");
+    const match = focusKey === undefined ? undefined : focusable(focusKey);
+    // A tool row that has just joined a group is inside it.
+    if (match && focusKey?.startsWith("tool:")) reveal(match);
+    const back = focusable("back");
+    const fallbacks = root.querySelectorAll<HTMLElement>("[data-focus-fallback]");
+    // A control that is hidden, as by a narrow pane drilling in, gives way to Back. One that is
+    // gone, as Stop on a finished turn, gives way to the turn's title.
+    const hidden = focused.isConnected || match !== undefined;
+    const others = hidden ? [back, ...fallbacks] : [...fallbacks, back];
+    const next = [match, ...others].find((node) => node !== undefined && isVisible(node));
+    // It may be far from where the old node was, and the focused element has to be on screen.
     next?.focus();
     next?.scrollIntoView?.({ block: "nearest" });
   }
@@ -372,14 +442,42 @@ export function createAppController(
     return { mode: "detail", input };
   }
 
-  /** Says that a session needs input or has just finished, once for the list and its turn. */
+  /**
+   * Says that a session wants attention or has just finished, once for the list and its turn.
+   * Attention interrupts; a finish waits its turn.
+   */
   function announceState(
     from: RunState | undefined,
     { sessionID, title, state }: Pick<SessionSummary, "sessionID" | "title" | "state">,
+    reason?: string,
   ): void {
-    if (from === state) return;
-    if (state !== "needs_input" && (from === undefined || !isTerminalState(state))) return;
-    announce(`${title}: ${STATE_LABELS[state]}`, `${sessionID}:${state}`);
+    if (state === "running") {
+      // A retried step runs between its attempts, which are all one episode.
+      if (episodes.get(sessionID) !== "retrying") episodes.delete(sessionID);
+      return;
+    }
+    const news = `${cleanSessionTitle(title) || sessionID}: ${STATE_LABELS[state]}`;
+    const key = `${sessionID}:${state}`;
+    if (state === "succeeded" || state === "interrupted") {
+      episodes.delete(sessionID);
+      if (from !== undefined && from !== state) announce(news, key);
+      return;
+    }
+    if (from === state || episodes.get(sessionID) === state) return;
+    episodes.set(sessionID, state);
+    // A failure seen for the first time is history, not news.
+    if (state === "failed" && from === undefined) return;
+    announce(reason ? `${news}. ${reason}` : news, key, "alert");
+  }
+
+  /** Opens a session in a pane that has sessions but shows none. */
+  function autoSelect(): void {
+    if (mode !== "side_pane" || selectedSessionID !== null || pendingToolInspect) return;
+    const next = defaultSession(sessions ?? [], gone);
+    if (next === undefined) return;
+    selectedSessionID = next;
+    autoSelected = true;
+    unseen.delete(next);
   }
 
   function applySessions(next: readonly SessionSummary[]): void {
@@ -395,10 +493,11 @@ export function createAppController(
         if (!isTerminalState(state)) unseen.delete(sessionID);
         else if (sessionID !== selectedSessionID && finished) unseen.add(sessionID);
         // One at a time, so that a pinned turn's news is recognized as already said.
-        announceState(from, session);
+        announceState(from, session, session.error);
       }
     }
     sessions = next;
+    autoSelect();
   }
 
   /**
@@ -423,6 +522,8 @@ export function createAppController(
     activeOrder = [];
     completedOpen = null;
     unseen.clear();
+    gone.clear();
+    episodes.clear();
     reset(null, null);
     // The screen reader regions would otherwise keep that conversation's titles and errors.
     listError = null;
@@ -473,6 +574,7 @@ export function createAppController(
     if (previous && !sameTurn) {
       selectionGen += 1;
       toolLoads.clear();
+      raw = false;
       if (stickyStopErrorMessageID === null || previous.messageID !== stickyStopErrorMessageID) {
         actionError = null;
       }
@@ -497,9 +599,12 @@ export function createAppController(
     toolLoads.reconcile(output);
     if (mode === "inline") selectedMessageID = output.messageID ?? selectedMessageID;
     // An unpinned pane announces from its list, which covers every session. A pinned turn can
-    // finish while its session runs on, so the turn has to speak for itself.
-    if (mode === "inline" || selectedMessageID !== null) {
-      announceState(sameTurn ? previous?.state : undefined, output);
+    // finish while its session runs on, so the turn has to speak for itself. What wants attention
+    // is said with its reason, which only the turn has.
+    const attention = ["retrying", "needs_input", "failed"].includes(output.state);
+    if (attention || mode === "inline" || selectedMessageID !== null) {
+      const reason = output.retry?.message ?? output.error ?? undefined;
+      announceState(sameTurn ? previous?.state : undefined, output, reason);
     }
     if (output.diffFailed && (wasRetryingDiff || !sameTurn || !previous?.diffFailed)) {
       announce(diffFailedNote(selectedDetail));
@@ -587,6 +692,7 @@ export function createAppController(
   function dropUnreadable(error: unknown): void {
     const text = messageOf(error);
     if (SESSION_GONE.test(text)) {
+      if (selectedSessionID !== null) gone.add(selectedSessionID);
       reset(null, null);
       listVersion = null;
       announce("Selected session is no longer available");
@@ -685,6 +791,10 @@ export function createAppController(
     selectionGen += 1;
     sessionGen += 1;
     toolLoads.clear();
+    if (sessionID !== selectedSessionID) turnsOpen = false;
+    if (sessionID === null) drilledIn = false;
+    autoSelected = false;
+    raw = false;
     selectedSessionID = sessionID;
     selectedMessageID = messageID;
     selectedDetail = null;
@@ -731,6 +841,7 @@ export function createAppController(
   /** `pin` holds the side pane on `messageID`, the turn the host asked about. */
   function follow(sessionID: string, messageID: string | null, pin = false): void {
     const halted = unhalt();
+    drilledIn = true;
     // Otherwise the side pane follows the latest turn.
     const pinned = mode === "side_pane" && !pin ? null : messageID;
     const same =
@@ -761,6 +872,7 @@ export function createAppController(
   /** Reads the turn once more, such as a finished one whose diff read failed. */
   function retryDiff(): void {
     if (retryingDiff) return;
+    drilledIn = true;
     detailStale = true;
     retryingDiff = true;
     render();
@@ -781,8 +893,16 @@ export function createAppController(
     resume();
   }
 
+  function focusable(key: string): HTMLElement | undefined {
+    return [...root.querySelectorAll<HTMLElement>("[data-focus]")].find(
+      (node) => node.dataset["focus"] === key,
+    );
+  }
+
   function selectSession(sessionID: string): void {
     hostPinnedTurn = null;
+    drilledIn = true;
+    autoSelected = false;
     const halted = unhalt();
     // A row follows its session's latest turn, so it also releases a pinned one.
     if (
@@ -791,13 +911,39 @@ export function createAppController(
       cancelledMessageID !== null
     ) {
       retarget(sessionID, null);
-      return;
+    } else {
+      unseen.delete(sessionID);
+      const retry = halted || detailBlocked;
+      if (detailBlocked) unblock();
+      render();
+      if (retry) resume();
     }
-    unseen.delete(sessionID);
-    const retry = halted || detailBlocked;
-    if (detailBlocked) unblock();
+    // A narrow pane hides the list behind the detail, and the pressed row with it.
+    if (focusable(`session:${sessionID}`)?.checkVisibility?.() === false)
+      focusable("back")?.focus();
+  }
+
+  function showList(): void {
+    drilledIn = false;
+    const sessionID = selectedSessionID;
+    // The row may be inside the folded completed group.
+    if (sessions?.some((s) => s.sessionID === sessionID && isTerminalState(s.state))) {
+      completedOpen = true;
+    }
     render();
-    if (retry) resume();
+    const row = sessionID === null ? undefined : focusable(`session:${sessionID}`);
+    row?.focus();
+    row?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  /** Holds the pane on an earlier turn of the session, or with null follows the latest again. */
+  function selectTurn(messageID: string | null): void {
+    if (selectedSessionID === null) return;
+    if (selectedDetail && messageID === selectedMessageID) return;
+    hostPinnedTurn = null;
+    drilledIn = true;
+    unhalt();
+    retarget(selectedSessionID, messageID);
   }
 
   /** Shows a cancelled queued turn as stopped without asking for it: it no longer exists. */
@@ -812,6 +958,10 @@ export function createAppController(
       ...rest,
       state: "interrupted",
       queued: false,
+      // Its prompt no longer waits either, so it offers no Withdraw.
+      parts: detail.parts.map((part) =>
+        part.type === "user" && part.id === messageID ? { ...part, queued: false } : part,
+      ),
       completedAt: Date.now(),
       pendingPermissions: [],
       pendingForms: [],
@@ -843,13 +993,81 @@ export function createAppController(
       return;
     }
     const { queued } = selectedDetail;
+    drilledIn = true;
     stoppingTurns.add(turnKey(target));
-    cancelQueue.push({ target, queued, sessionAtPress: sessionGen, turnAtPress: selectionGen });
+    const cancel = { target, queued, sessionAtPress: sessionGen, turnAtPress: selectionGen };
+    cancelQueue.push(() => runStop(cancel));
     clearActionError();
     render();
     // Drop the read in flight: it fails as soon as the prompt leaves the inbox.
     if (queued) resume();
     void drainCancelQueue();
+  }
+
+  function withdrawQueued(messageID: string): void {
+    const detail = selectedDetail;
+    if (!detail) return;
+    const { sessionID, turnToken: token } = detail;
+    // The queued turn on screen is withdrawn as its Stop does it, which also settles the view.
+    if (detail.messageID === messageID) {
+      stopTurn({ sessionID, messageID, incarnation: incarnationOf(detail), token });
+      return;
+    }
+    const key = followUpKey(sessionID, messageID);
+    if (withdrawing.has(key)) return;
+    withdrawing.add(key);
+    const sessionAtPress = sessionGen;
+    cancelQueue.push(() => runWithdraw(sessionID, messageID, sessionAtPress));
+    clearActionError();
+    render();
+    void drainCancelQueue();
+  }
+
+  async function runWithdraw(
+    sessionID: string,
+    messageID: string,
+    sessionAtPress: number,
+  ): Promise<void> {
+    let outcome: CancelOutcome = "interrupted";
+    let failure: string | null = null;
+    try {
+      const result = await app.callServerTool(
+        { name: "cancel", arguments: { sessionID, messageID } },
+        { signal: lifetime.signal },
+      );
+      if (!result.isError) {
+        outcome = CancelOutputSchema.parse(result.structuredContent).outcome;
+      } else if (!TURN_GONE.test(toolErrorText(result))) {
+        // A prompt OpenCode no longer has was withdrawn elsewhere, which is what was asked.
+        throw new Error(toolErrorText(result));
+      }
+    } catch (error) {
+      failure = `Withdraw failed: ${messageOf(error)}`;
+    }
+    if (disposed) return;
+    withdrawing.delete(followUpKey(sessionID, messageID));
+    if (sessionAtPress !== sessionGen) {
+      render();
+      return;
+    }
+    unhalt();
+    if (failure !== null) {
+      actionError = failure;
+    } else if (outcome === "interrupted") {
+      announce("Withdrew queued follow-up");
+      if (selectedDetail) {
+        const parts = selectedDetail.parts.filter((part) => part.id !== messageID);
+        selectedDetail = { ...selectedDetail, parts };
+      }
+    } else if (outcome === "interrupt_requested") {
+      // It was delivered before `cancel` reached it, so the press stopped a running turn.
+      announce("The follow-up had already started. Stop requested.");
+    } else {
+      actionError = "That follow-up had already run or been replaced, so nothing was withdrawn.";
+    }
+    detailStale = true;
+    render();
+    resume();
   }
 
   async function drainCancelQueue(): Promise<void> {
@@ -858,7 +1076,7 @@ export function createAppController(
     try {
       let next = cancelQueue.shift();
       while (!disposed && next) {
-        await runStop(next);
+        await next();
         next = cancelQueue.shift();
       }
     } finally {
@@ -883,7 +1101,12 @@ export function createAppController(
       outcome =
         text === null ? CancelOutputSchema.parse(result.structuredContent).outcome : "interrupted";
       if (outcome === "stale_turn") {
-        failure = "That turn was already replaced by a newer one, so nothing was stopped.";
+        // A follow-up waiting behind the turn makes the server refuse to interrupt the session.
+        const waiting =
+          !queued && turnAtPress === selectionGen && selectedDetail?.parts.some(isQueuedPrompt);
+        failure = waiting
+          ? "A queued follow-up is waiting. Withdraw it first, then stop the running turn."
+          : "That turn was already replaced by a newer one, so nothing was stopped.";
       }
     } catch (error) {
       failure = `Stop failed: ${messageOf(error)}`;
@@ -922,7 +1145,7 @@ export function createAppController(
     } else if (delivered === null && selectedDetail) {
       settleCancelled(selectedDetail, messageID);
     } else {
-      if (outcome === "interrupt_requested") announce("Stop requested — waiting for OpenCode…");
+      if (outcome === "interrupt_requested") announce("Stop requested. Waiting for OpenCode…");
       detailStale = true;
       detailError = unconfirmed;
     }
@@ -952,6 +1175,7 @@ export function createAppController(
   async function openFile(uri: string): Promise<void> {
     const safe = validateFileUri(uri, selectedDetail?.workspaceUri);
     if (safe === null) return;
+    drilledIn = true;
     await askHost(
       () =>
         app.request(
@@ -1026,6 +1250,7 @@ export function createAppController(
       return false;
     }
     mode = "side_pane";
+    drilledIn = selectedSessionID !== null && !autoSelected;
     unhalt();
     return true;
   }
@@ -1034,6 +1259,8 @@ export function createAppController(
     // A `start` call has no turn yet; its result names the one to follow.
     if (args && "prompt" in args) {
       startedAsInlineCard = true;
+      // Shown at once, before the server has a turn to report it in.
+      prompt = typeof args["prompt"] === "string" ? args["prompt"] : null;
       placeholder = "Starting OpenCode subagent…";
       render();
       return;
@@ -1075,7 +1302,9 @@ export function createAppController(
     // A card with no turn yet, a view this call opened, or a pane whose conversation it just
     // replaced shows the turn that ran it.
     const unfollowed =
-      switched || pending !== null || (selectedSessionID === null && (mode === "inline" || first));
+      switched ||
+      pending !== null ||
+      ((selectedSessionID === null || autoSelected) && (mode === "inline" || first));
     if (!unfollowed) {
       const selected = selectedMessageID ?? selectedDetail?.messageID ?? null;
       if (sessionID !== selectedSessionID) return;
@@ -1119,6 +1348,7 @@ export function createAppController(
       if (rescoped) unscopedCard = false;
       switch (output.mode) {
         case "list":
+          drilledIn = false;
           showSidePane();
           applyScope(output);
           if (scoped) {
@@ -1180,6 +1410,7 @@ export function createAppController(
     const turn = TurnResultSchema.safeParse(content);
     if (turn.success) {
       startedAsInlineCard = true;
+      promptMessageID ??= turn.data.messageID ?? null;
       hostPinnedTurn = null;
       adoptConversation(turn.data.conversationID);
       follow(turn.data.sessionID, turn.data.messageID ?? null);

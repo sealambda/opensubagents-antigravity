@@ -11,6 +11,7 @@ import type {
   FileDiffView,
   PendingFormView,
   PendingPermissionView,
+  RetryView,
   SessionSummary,
   TokenUsageView,
   ToolCallView,
@@ -69,7 +70,12 @@ export interface RawTurnMessage extends HeldPrompt {
   readonly parts: readonly TurnPart[];
   readonly tools: readonly ToolCallView[];
   readonly text: string;
+  readonly retry?: RetryView;
   readonly error?: string;
+  readonly errorStatus?: number;
+  readonly completedAt?: number;
+  readonly finish?: string;
+  readonly compactionStatus?: "running" | "completed" | "failed";
   readonly outputTruncated?: boolean;
 }
 

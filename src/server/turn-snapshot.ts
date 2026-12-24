@@ -5,7 +5,7 @@ import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Clock, Duration, Effect, Option } from "effect";
-import { TERMINAL_STATES } from "../shared/constants.js";
+import { MAX_TURN_OUTLINES, TERMINAL_STATES } from "../shared/constants.js";
 import {
   type HeldPrompt,
   type ListMessagesOptions,
@@ -13,7 +13,15 @@ import {
   type RawInboxItem,
   type RawTurnMessage,
 } from "../shared/contracts.js";
-import type { FileDiffView, RunState, StatusDetailOutput, StatusInput } from "../shared/schema.js";
+import type {
+  FileDiffView,
+  RunState,
+  StatusDetailOutput,
+  StatusInput,
+  TurnOutline,
+  TurnPart,
+} from "../shared/schema.js";
+import { cleanSessionTitle } from "../shared/title.js";
 import {
   type PluginDomainError,
   SessionAccessError,
@@ -25,21 +33,26 @@ import { logEvent } from "./logging.js";
 import {
   directoryAt,
   isAccessibleSession,
+  isStep,
   leavesPromptsWaiting,
   newestPromptIndex,
   type ResultTooLargeError,
   restartedSince,
+  retryOf,
+  stepStoppedAt,
   textOf,
   toolsOf,
   truncateStatusPayload,
   truncateToolPayload,
   turnEnd,
+  userPart,
 } from "./validation.js";
 
 /** Every failure a tool can report. */
 export type HandlerError = PluginDomainError | SessionNotFoundError | ResultTooLargeError;
 
 const VERSION_CHARS = 16;
+const PREVIEW_CHARS = 160;
 /** The longest a turn's result is held back for its diff. */
 export const DIFF_TIMEOUT_MS = 5_000;
 
@@ -96,6 +109,19 @@ export interface Turn {
   readonly queued: boolean;
   /** The turn's own messages after the prompt, as `turnEnd` bounds them. */
   readonly replies: readonly RawTurnMessage[];
+  /** The prompt as parts shown before the replies. */
+  readonly opening: readonly TurnPart[];
+  /** Prompts shown after the replies: steered into the execution, or waiting behind it. */
+  readonly followUps: readonly TurnPart[];
+  /**
+   * The newest assistant or compaction message of an execution that has no end marker yet: for a
+   * queued prompt, the execution it waits behind.
+   */
+  readonly step?: RawTurnMessage | undefined;
+  /** The execution stopped on an error or during a retry, without recording an end marker. */
+  readonly halted?: boolean;
+  /** The same for the newest execution, when this turn ended before it. */
+  readonly tailHalted?: boolean;
   /** The marker that ended the turn, or the one that left its prompt waiting. */
   readonly idle?: RawTurnMessage | undefined;
   /** No later prompt, and nothing has run since the turn's end marker. */
@@ -156,15 +182,21 @@ function stoppedOn(
     : undefined;
 }
 
+const queuedPart = (item: RawInboxItem): TurnPart =>
+  userPart(item.id, item.promptText ?? "", sendTime(item), true);
+
 const queuedTurn = (item: RawInboxItem, messages: readonly RawTurnMessage[]): Turn => ({
   messageID: item.id,
   startedAt: sendTime(item),
   sentAt: sendTime(item),
   prompt: identityOf(item),
-  history: [],
-  ranAt: -1,
+  history: messages,
+  ranAt: messages.length - 1,
   queued: true,
   replies: [],
+  opening: [queuedPart(item)],
+  followUps: [],
+  step: messages.slice(messages.findLastIndex(({ type }) => type === "idle") + 1).findLast(isStep),
   idle: stoppedOn(item, messages),
   latest: false,
   execution: new Set(),
@@ -187,6 +219,11 @@ function deliveredTurn(messages: readonly RawTurnMessage[], start: number): Turn
     ranAt: start + 1 + replies.findIndex((message) => message.type === "assistant"),
     queued: false,
     replies,
+    opening: prompt?.parts ?? [],
+    followUps: after
+      .slice(0, end === -1 ? after.length : end)
+      .flatMap((message) => (message.type === "user" ? message.parts : [])),
+    step: end === -1 ? after.findLast(isStep) : undefined,
     idle: after[end],
     latest: !after.some(
       ({ type }, index) =>
@@ -206,6 +243,8 @@ function newestDeliveredTurn(messages: readonly RawTurnMessage[]): Turn {
         ranAt: messages.length - 1,
         queued: false,
         replies: [],
+        opening: [],
+        followUps: [],
         latest: true,
         execution: new Set(),
       }
@@ -232,46 +271,64 @@ const readTurn = Effect.fnUntraced(function* (
   readMessages: Effect.Effect<readonly RawTurnMessage[], HandlerError>,
 ) {
   const gateway = yield* OpenCodeGateway;
+  // Inbox first: a prompt delivered between the two reads then shows up in the messages.
+  const inbox = yield* gateway.listInbox(sessionID);
+  const messages = yield* readMessages;
+  // OpenCode can deliver several waiting prompts between the two reads.
+  const deliveredIDs = new Set(messages.filter(({ type }) => type === "user").map(({ id }) => id));
+  const waiting = inbox.filter((item) => item.type === "user" && !deliveredIDs.has(item.id));
+  /** A turn still under way stays in view, with what waits behind it. */
+  const withWaiting = (turn: Turn): Turn => ({
+    ...turn,
+    followUps: [...turn.followUps, ...waiting.map(queuedPart)],
+  });
   if (messageID === undefined) {
-    // Inbox first: a prompt delivered between the two reads then shows up in the messages.
-    const inbox = yield* gateway.listInbox(sessionID);
-    const messages = yield* readMessages;
     const delivered = newestDeliveredTurn(messages);
-    // OpenCode can deliver several waiting prompts between the two reads.
-    const deliveredIDs = new Set(
-      messages.filter(({ type }) => type === "user").map(({ id }) => id),
-    );
+    if (delivered.messageID !== null && delivered.idle === undefined) return withWaiting(delivered);
     let queued: RawInboxItem | undefined;
-    for (const item of inbox) {
-      if (item.type !== "user" || deliveredIDs.has(item.id)) continue;
+    for (const item of waiting) {
       // On a tie the one further back in the queue counts as newer.
       if (queued === undefined || sendTime(item) >= sendTime(queued)) queued = item;
     }
     return queued && sentAfter(queued, delivered) ? queuedTurn(queued, messages) : delivered;
   }
-  let messages = yield* readMessages;
-  let start = messages.findIndex(isPrompt(messageID));
-  if (start === -1) {
-    const queued = (yield* gateway.listInbox(sessionID)).find(isPrompt(messageID));
-    if (queued) return queuedTurn(queued, messages);
-    // It may have been delivered between the two reads.
-    messages = yield* readMessages;
-    start = messages.findIndex(isPrompt(messageID));
+  const start = messages.findIndex(isPrompt(messageID));
+  if (start !== -1) {
+    const delivered = deliveredTurn(messages, start);
+    const held = inbox.find(isPrompt(messageID));
+    // Another prompt under the same ID was delivered between the two reads.
+    if (held !== undefined && identityOf(held) !== delivered.prompt) {
+      return yield* new UnknownTurnError({
+        sessionID,
+        messageID,
+        message: replacedMessage(sessionID, messageID),
+        replaced: true,
+      });
+    }
+    return delivered.idle === undefined && delivered.latest ? withWaiting(delivered) : delivered;
   }
-  if (start === -1) {
-    return yield* new UnknownTurnError({
-      sessionID,
-      messageID,
-      message: `Session ${sessionID} has no turn ${messageID}. It was never sent or was cancelled while queued; pass the messageID returned by start.`,
-    });
-  }
-  return deliveredTurn(messages, start);
+  const queued = waiting.find(isPrompt(messageID));
+  if (queued) return queuedTurn(queued, messages);
+  return yield* new UnknownTurnError({
+    sessionID,
+    messageID,
+    message: `Session ${sessionID} has no turn ${messageID}. It was never sent or was cancelled while queued; pass the messageID returned by start.`,
+  });
 });
+
+/** When the turn's execution stopped, or may have, without an end marker to say so. */
+const stoppedAt = ({ queued, idle, step }: Turn): number | undefined =>
+  queued && idle ? idle.createdAt : stepStoppedAt(step);
+
+/** Whose execution needs checking: the turn's own or, once that has ended, the newest one. */
+const unsettled = (turn: Turn): Turn =>
+  turn.idle && !turn.queued ? newestDeliveredTurn(turn.history) : turn;
 
 /**
  * The turn opened by `messageID`, or by the newest prompt, looking in the inbox too. A waiting
- * prompt counts as left behind only once the session is found inactive and a second look still
- * finds it waiting, with nothing run since.
+ * prompt counts as left behind, and an execution that ends in an error or a retry without an end
+ * marker as halted, only once the session is found inactive and a second look still finds it so,
+ * with nothing run since.
  */
 export const resolveTurn = Effect.fnUntraced(function* (
   sessionID: string,
@@ -280,9 +337,11 @@ export const resolveTurn = Effect.fnUntraced(function* (
 ) {
   const gateway = yield* OpenCodeGateway;
   const first = yield* readTurn(sessionID, messageID, readMessages);
-  if (!first.queued || first.idle === undefined) return first;
+  if (stoppedAt(unsettled(first)) === undefined) return first;
   // A session stays active while it hands over from a failed turn to a waiting one.
-  if (yield* gateway.isSessionActive(sessionID)) return { ...first, idle: undefined };
+  if (yield* gateway.isSessionActive(sessionID)) {
+    return first.queued ? { ...first, idle: undefined } : first;
+  }
   // The prompt may have been delivered, and even have finished, since the first look.
   const turn = yield* readTurn(sessionID, messageID, readMessages);
   // A caller would otherwise take the replacement for the turn it named.
@@ -294,12 +353,17 @@ export const resolveTurn = Effect.fnUntraced(function* (
       replaced: true,
     });
   }
-  if (!turn.queued || turn.idle === undefined) return turn;
-  // OpenCode can start another execution for the prompt, which shows no message at first, and in
-  // the same millisecond as the last one ended.
+  const at = stoppedAt(unsettled(turn));
+  if (at === undefined) return turn;
+  // OpenCode can start another execution, which shows no message at first, and in the same
+  // millisecond as the last one ended.
   const { busyAt } = yield* gateway.getSession(sessionID);
   const now = yield* Clock.currentTimeMillis;
-  return restartedSince(busyAt, turn.idle.createdAt, now) ? { ...turn, idle: undefined } : turn;
+  if (restartedSince(busyAt, at, now)) {
+    return turn.queued ? { ...turn, idle: undefined, step: undefined } : turn;
+  }
+  if (turn.idle) return turn.queued ? turn : { ...turn, tailHalted: true };
+  return { ...turn, halted: true };
 });
 
 /** The pending requests that block this turn, not a finished or a queued one. */
@@ -323,7 +387,9 @@ export function stateOf(
   if (permissions.length > 0 || forms.length > 0) return "needs_input";
   if (turn.idle) return turn.idle.outcome ?? "succeeded";
   // A session that never received a prompt has nothing left to run.
-  return turn.messageID === null ? "succeeded" : "running";
+  if (turn.messageID === null) return "succeeded";
+  if (turn.halted) return "failed";
+  return retryOf(turn.step) === undefined ? "running" : "retrying";
 }
 
 /** The permissions and forms blocking this turn. */
@@ -389,6 +455,27 @@ const finishedWork = ({ messageID, idle, replies }: Turn): string =>
       .map(({ id }) => id),
   ].join(" ");
 
+/** The session's delivered turns, oldest first, as far back as the outline goes. */
+function outlineOf(
+  messages: readonly RawTurnMessage[],
+  stateAt: (turn: Turn) => RunState,
+  fallbackStart: number,
+): Pick<StatusDetailOutput, "turns" | "omittedTurnCount"> {
+  const prompts = messages.flatMap(({ type }, index) => (type === "user" ? [index] : []));
+  if (prompts.length === 0) return {};
+  const omitted = prompts.length - MAX_TURN_OUTLINES;
+  const turns = prompts.slice(-MAX_TURN_OUTLINES).map((start): TurnOutline => {
+    const turn = deliveredTurn(messages, start);
+    return {
+      messageID: messages[start]?.id ?? "",
+      preview: cleanSessionTitle(messages[start]?.promptText ?? "", PREVIEW_CHARS),
+      startedAt: turn.startedAt ?? fallbackStart,
+      state: stateAt(turn),
+    };
+  });
+  return { turns, ...(omitted > 0 ? { omittedTurnCount: omitted } : {}) };
+}
+
 /**
  * A turn's full state, before it is cut to a byte budget and versioned, and the identity of the
  * prompt it was read from.
@@ -429,13 +516,29 @@ export const readSnapshot = Effect.fnUntraced(function* (
   }
   const { diffs, diffFailed } = changes;
   const { pendingPermissions, pendingForms, state } = blockers(turn);
-  const { replies, idle } = turn;
+  const { replies, idle, halted, step } = turn;
+  const retry = state === "retrying" ? retryOf(step) : undefined;
+  // A crash during a retry's backoff leaves only the retry to say why.
+  const cause = retry ?? (state === "failed" && halted ? step?.retry : undefined);
+  // The message that says why: the end marker, else what failed before it or without one.
   const failure =
-    state === "failed" ? replies.findLast((message) => message.error)?.error : undefined;
-  const completedAt = TERMINAL_STATES.has(state) ? (idle?.createdAt ?? session.idleAt) : undefined;
+    idle?.error !== undefined
+      ? idle
+      : state !== "failed"
+        ? undefined
+        : halted
+          ? step
+          : replies.findLast((message) => message.error);
+  const errorStatus = failure?.errorStatus ?? cause?.status;
+  const endedAt = halted ? stoppedAt(turn) : (idle?.createdAt ?? session.idleAt);
+  const completedAt = TERMINAL_STATES.has(state) ? endedAt : undefined;
   const { conversationID } = input;
   const owner = session.rootConversationID;
-  const parts = replies.flatMap((message) => message.parts);
+  const parts = [
+    ...turn.opening,
+    ...replies.flatMap((message) => message.parts),
+    ...turn.followUps,
+  ];
   const detail = {
     mode: "detail",
     sessionID,
@@ -465,7 +568,17 @@ export const readSnapshot = Effect.fnUntraced(function* (
     pendingForms,
     tokens: session.tokens,
     cost: session.cost,
-    error: idle?.error ?? failure ?? null,
+    ...(retry === undefined ? {} : { retry }),
+    error: failure?.error ?? cause?.message ?? null,
+    ...(errorStatus === undefined ? {} : { errorStatus }),
+    ...outlineOf(
+      turn.history,
+      // A halted execution is over for every turn that shares it.
+      (listed) =>
+        blockers((halted || turn.tailHalted) && !listed.idle ? { ...listed, halted: true } : listed)
+          .state,
+      session.createdAt,
+    ),
     truncated: replies.some((message) => message.outputTruncated),
   } satisfies StatusDetailOutput;
   return { detail, prompt: turn.prompt };

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import type { StatusDetailOutput, StatusInput, StatusToolOutput } from "../shared/schema.js";
 import { isCurrentCopy, isFinishedTool, isTerminalState } from "./helpers.js";
-import { fetchStatus, type HostApp, messageOf, withoutPatchLinks } from "./host.js";
+import { fetchStatus, type HostApp, messageOf } from "./host.js";
 import { listedToolIDs, loadedStatus, type ToolLoad } from "./transcript.js";
 
 /** What loading a tool call needs from the view that shows it. */
@@ -111,7 +111,7 @@ export function createToolLoads({
   async function read(toolID: string): Promise<void> {
     const turn = detail();
     if (!turn) return;
-    const { sessionID, messageID, workspaceUri: workspaceAtStart } = turn;
+    const { sessionID, messageID } = turn;
     const source = takeSource(toolID);
     const atTerminal = isTerminalState(turn.state);
     const shown = copies.get(toolID);
@@ -136,18 +136,10 @@ export function createToolLoads({
       if (output.sessionID !== sessionID || output.tool.id !== toolID) {
         throw new Error("status returned another tool call");
       }
-      // A workspace dropped or moved while the read was out, or another one in the answer, cannot
-      // vouch for its links.
-      const workspace = detail()?.workspaceUri;
-      const vouched =
-        workspace !== undefined &&
-        workspace === workspaceAtStart &&
-        output.workspaceUri === workspace;
       load = {
         state: "loaded",
-        tool: vouched ? output.tool : withoutPatchLinks(output.tool),
+        tool: output.tool,
         messageID: output.messageID,
-        workspaceUri: output.workspaceUri,
         final: atTerminal,
         source: "ui",
       };
@@ -214,7 +206,7 @@ export function createToolLoads({
     void drain();
   }
 
-  function adopt({ messageID, tool, workspaceUri }: StatusToolOutput): void {
+  function adopt({ messageID, tool }: StatusToolOutput): void {
     const shown = copies.get(tool.id);
     // The host may have asked with a smaller `maxBytes`: never trade a whole copy for a clipped one.
     const downgrade =
@@ -226,21 +218,10 @@ export function createToolLoads({
     if (downgrade) return;
     // Supersedes any read of this call still out.
     takeSource(tool.id);
-    // The host may have prepared its copy before the session moved. Before any detail is here,
-    // `reconcile` checks the workspace.
-    const turn = detail();
-    const vouched =
-      workspaceUri !== undefined && (turn === null || workspaceUri === turn.workspaceUri);
-    copies.set(tool.id, {
-      state: "loaded",
-      tool: vouched ? tool : withoutPatchLinks(tool),
-      messageID,
-      workspaceUri,
-      source: "host",
-    });
+    copies.set(tool.id, { state: "loaded", tool, messageID, source: "host" });
   }
 
-  function reconcile({ messageID, parts, workspaceUri }: StatusDetailOutput): void {
+  function reconcile({ messageID, parts }: StatusDetailOutput): void {
     const listed = listedToolIDs(parts);
     for (const [toolID, load] of copies) {
       if (load.state !== "loaded") continue;
@@ -249,9 +230,6 @@ export function createToolLoads({
       // A full copy of a running call would freeze it, so a newer preview replaces it.
       if (otherTurn || (listed.has(toolID) && !isFinishedTool(load.tool.status))) {
         copies.delete(toolID);
-      } else if (load.workspaceUri !== workspaceUri) {
-        // An unnamed or changed workspace cannot vouch for file links on cached tool copies.
-        copies.set(toolID, { ...load, tool: withoutPatchLinks(load.tool) });
       }
     }
   }

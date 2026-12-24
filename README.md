@@ -42,8 +42,10 @@
   and each Antigravity conversation lists only its own.
 - **Model output stays inert.** Replies render as Markdown without `innerHTML`, and a file link opens
   only if the file really is inside the workspace.
-- **Results fit the host.** Every tool result stays below Antigravity's 1 MiB cap, and clipped tool
+- **Results fit the host.** Every tool result stays below the 1 MiB Antigravity cap, and clipped tool
   output loads on demand.
+- **Stalled retries do not stay hidden.** When a provider quota, rate limit, or authentication error
+  stalls a turn, `wait` returns early so the agent can switch models, keep waiting, or tell you.
 
 ## Architecture
 
@@ -106,14 +108,14 @@ OpenCode."_ To uninstall, run `agy plugin uninstall opensubagents`.
 
 ## Tools
 
-| Tool     | Key inputs (`?` = optional)                                                                     | Key outputs                                                                                                              |
-| -------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `start`  | `prompt`, `directory` (abs path), `model?`, `agent?` (`general`), `sessionID?`, `clientTurnID?` | `sessionID`, `messageID`, `state`, `queued?`, `model`, `directory`, `startedAt`                                          |
-| `status` | `sessionID?`, `messageID?`, `toolID?`, `afterVersion?`, `waitMs?`, `includeDiff?`, `maxBytes?`  | `mode: "list"` without `sessionID`, `"detail"` with it, `"tool"` with `toolID`                                           |
-| `wait`   | `sessionID`, `messageID?`, `timeoutSeconds?` (default `3000`, max `3500`), `includeDiff?`       | `state`, `queued`, `timedOut`, `text`, `tools`, `diffs`, `pendingPermissions`, `pendingForms`, `tokens`, `cost`, `error` |
-| `cancel` | `sessionID`, `messageID`, `expectedTurnToken?`                                                  | `sessionID`, `messageID`, `outcome` (see below), `state`                                                                 |
+| Tool     | Key inputs (`?` = optional)                                                                                | Key outputs                                                                                                                        |
+| -------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `start`  | `prompt`, `directory` (abs path), `model?`, `agent?` (`general`), `sessionID?`, `clientTurnID?`            | `sessionID`, `messageID`, `state`, `queued?`, `model`, `directory`, `startedAt`                                                    |
+| `status` | `sessionID?`, `messageID?`, `toolID?`, `afterVersion?`, `waitMs?`, `includeDiff?`, `maxBytes?`             | `mode: "list"` without `sessionID`, `"detail"` with it (including `parts`, `turns?`, `retry?`), `"tool"` with `toolID`             |
+| `wait`   | `sessionID`, `messageID?`, `timeoutSeconds?` (default `3000`, max `3500`), `includeDiff?`, `afterRetryAt?` | `state`, `queued`, `timedOut`, `text`, `tools`, `diffs`, `pendingPermissions`, `pendingForms`, `tokens`, `cost`, `retry?`, `error` |
+| `cancel` | `sessionID`, `messageID`, `expectedTurnToken?`                                                             | `sessionID`, `messageID`, `outcome` (see below), `state`                                                                           |
 
-All wire schemas are defined once in `src/shared/schema.ts`. The rest of this section is reference
+`src/shared/schema.ts` defines every wire schema once. The rest of this section is reference
 for edge cases.
 
 ### Turn lifecycle and idempotency
@@ -132,6 +134,24 @@ for edge cases.
 - With a `clientTurnID`, `start` reads the turn back and can report `queued: true` or `needs_input`.
   If that read fails or takes more than 2 s, `start` fails and names the turn to check with `status`.
   OpenCode has already accepted the prompt.
+- A detail result from `status` includes user prompts as `user` parts and marks waiting follow-ups
+  as `queued`. It also outlines the session's turns in `turns`. `wait` never echoes user prompts in
+  `text`.
+
+### Provider retries
+
+A turn reports `retrying` while OpenCode waits to retry a failed provider request, such as a quota
+or rate limit. `wait` returns early with that state and a `retry` summary when the next attempt is
+60 s or more away. It also returns early on attempt 3 or higher, or on HTTP status 401, 402, or 403.
+The agent can then:
+
+- Cancel the turn and start a new session on another `model`, which suits quota and authentication
+  errors.
+- Call `wait` again with `afterRetryAt` set to `retry.at` to wait past that retry.
+- Tell you what blocks the turn.
+
+A follow-up queued behind a retrying turn also reports `retrying`, so `wait` wakes early. You can
+withdraw that follow-up from the UI.
 
 ### Cancelling a turn
 
@@ -192,12 +212,20 @@ OpenCode acts on whole sessions, which leaves two races with other clients such 
 | Live TUI drill-down & approval | OpenCode TUI or web UI | `opencode --session <id>` |
 
 In Desktop, the **OpenSubagents** side pane follows the conversation's sessions and the
-selected turn, with **Pause updates**, a chronological trace with inline patches, and **Raw** and
-**Copy raw** for replies.
+selected turn:
+
+- **Prompts and follow-ups** are visible in the trace, including follow-ups still in the queue.
+- **Quota and retry status** updates live, so a blocked turn does not look busy.
+- **Changed files** appear under `N files changed`, with unified diffs that expand inline.
+- **The layout adapts** to the pane width: a narrow pane drills into one session, and a wide one
+  splits the session list and the detail.
+- **Controls** include **Copy**, plus **Pause updates** and **Raw markdown** in the overflow menu.
+  Live model, effort, token, cost, and session details stay in a status dashboard at the top.
+- **Accessibility** follows WCAG 2.2 AA, with colors taken from the host theme.
 
 The agent calls `status({})` once after dispatching, which keeps the persistent side pane open across
-turns. A side pane you open yourself with `+` uses Antigravity's conversation metadata when the host
-sends it. Without it, the pane lists no sessions. If the host accepts messages from the pane,
+turns. A side pane you open yourself with `+` uses the Antigravity conversation metadata when the
+host sends it. Without it, the pane lists no sessions. If the host accepts messages from the pane,
 **Ask agent in chat** sends a message asking the agent for them.
 
 ## Diagnostics

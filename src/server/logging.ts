@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { Effect, Layer, Logger, type LogLevel, Predicate, References } from "effect";
 import { LOG_LEVEL_ENV_KEY } from "../shared/constants.js";
+import { RunStateSchema } from "../shared/schema.js";
 
 const LEVELS: ReadonlyMap<string, LogLevel.LogLevel> = new Map([
   ["", "Info"],
@@ -80,7 +81,8 @@ const FIELDS = {
   sessionID: isID,
   messageID: isID,
   toolID: isToolID,
-  state: oneOf("running", "succeeded", "failed", "interrupted", "needs_input"),
+  state: oneOf(...RunStateSchema.options),
+  errorStatus: isCount,
   outcome: oneOf("interrupted", "interrupt_requested", "already_completed", "stale_turn"),
   omittedPermissionCount: isCount,
   omittedFormCount: isCount,

@@ -25,6 +25,7 @@ import {
   resolveWorkspaceFileUri,
   truncateStatusPayload,
   truncateToolPayload,
+  userPart,
   validateDirectory,
 } from "../src/server/validation.js";
 import {
@@ -33,13 +34,19 @@ import {
   MANAGED_BY_VALUE,
   MAX_COMPLETED_SESSIONS,
   MAX_RESULT_BYTES,
+  MAX_TURN_OUTLINES,
+  MAX_USER_PART_CHARS,
   MAX_WAIT_MS,
+  MIN_RESULT_BYTES,
   ROOT_CONVERSATION_METADATA_KEY,
   SAME_MS_RESTART_GRACE_MS,
+  STALLED_RETRY_ATTEMPTS,
+  STALLED_RETRY_WAIT_MS,
 } from "../src/shared/constants.js";
-import { OpenCodeGateway } from "../src/shared/contracts.js";
+import { OpenCodeGateway, type RawTurnMessage } from "../src/shared/contracts.js";
 import {
   type FileDiffView,
+  type RetryView,
   type StatusDetailOutput,
   StatusDetailOutputSchema,
   type StatusInput,
@@ -51,6 +58,7 @@ import {
   type ToolCallView,
   type TurnPart,
 } from "../src/shared/schema.js";
+import { cleanSessionTitle } from "../src/shared/title.js";
 import { COST, FakeGateway, TOKENS } from "./fake-gateway.js";
 
 let workspace: string;
@@ -73,8 +81,33 @@ afterAll(async () => {
   await rm(join(workspace, ".."), { recursive: true, force: true });
 });
 
+/** What a test adds to a message of `fake`, by its ID. */
+let amendments: Map<string, Partial<RawTurnMessage>>;
+
+/** Gives delivered prompts their part, as the real gateway does, and applies the amendments. */
+function likeTheGateway(gateway: FakeGateway): void {
+  const { listMessages } = gateway;
+  const complete = (message: RawTurnMessage): RawTurnMessage => ({
+    ...message,
+    ...(message.type === "user"
+      ? {
+          parts: [
+            userPart(message.id, message.promptText ?? "", message.sentAt ?? message.createdAt),
+          ],
+        }
+      : {}),
+    ...amendments.get(message.id),
+  });
+  Object.assign(gateway, {
+    listMessages: (...args: Parameters<typeof listMessages>) =>
+      listMessages(...args).pipe(Effect.map((messages) => messages.map(complete))),
+  });
+}
+
 beforeEach(() => {
   fake = new FakeGateway();
+  amendments = new Map();
+  likeTheGateway(fake);
 });
 
 function run<A, E>(effect: Effect.Effect<A, E, OpenCodeGateway>): Promise<A> {
@@ -920,12 +953,16 @@ describe("turns waiting in the inbox", () => {
     expect(fake.diffRequests).toEqual([]);
   });
 
-  it("follows the queued prompt when messageID is omitted", async () => {
+  it("keeps the running turn in view, with the queued prompt at its end", async () => {
     const turn = queuedTurn();
 
     const output = await status({ sessionID: turn.sessionID });
 
-    expect(output).toMatchObject({ state: "running", messageID: turn.messageID, text: "" });
+    expect(output).toMatchObject({ state: "running", queued: false, text: "EARLIER WORK" });
+    expect(output.messageID).not.toBe(turn.messageID);
+    expect(output.tools.map((call) => call.id)).toEqual(["earlier"]);
+    expect(output.parts.at(0)).toMatchObject({ type: "user", id: output.messageID });
+    expect(output.parts.at(-1)).toMatchObject({ type: "user", id: turn.messageID, queued: true });
   });
 
   it("cancels a queued prompt without interrupting the running turn", async () => {
@@ -1185,8 +1222,9 @@ describe("queued and steered prompts", () => {
     fake.deliverTurn(sessionID, first.messageID);
 
     await expect(status({ sessionID })).resolves.toMatchObject({
-      messageID: second.messageID,
-      queued: true,
+      messageID: first.messageID,
+      queued: false,
+      parts: [{ id: first.messageID }, { id: second.messageID, queued: true }],
     });
     await expect(run(cancelTurn({ sessionID, messageID: first.messageID }))).resolves.toMatchObject(
       { outcome: "stale_turn" },
@@ -1226,7 +1264,10 @@ describe("queued and steered prompts", () => {
 
     const [first, second] = fake.prompts.map((sent) => Number(sent.metadata?.["sentAt"]));
     expect(second).toBeGreaterThan(Number(first));
-    await expect(status({ sessionID })).resolves.toMatchObject({ messageID: "msg_a" });
+    await expect(status({ sessionID })).resolves.toMatchObject({
+      messageID: "msg_z",
+      parts: [{ id: "msg_z" }, { id: "msg_a", queued: true }],
+    });
     await expect(run(cancelTurn({ sessionID, messageID: "msg_z" }))).resolves.toMatchObject({
       outcome: "stale_turn",
     });
@@ -1292,7 +1333,10 @@ describe("queued and steered prompts", () => {
     // Sent from another client, so only its delivery time is on record.
     const messageID = fake.beginTurn(sessionID);
 
-    await expect(status({ sessionID })).resolves.toMatchObject({ messageID: queued });
+    await expect(status({ sessionID })).resolves.toMatchObject({
+      messageID,
+      parts: [{ id: messageID }, { id: queued, queued: true }],
+    });
     await expect(run(cancelTurn({ sessionID, messageID }))).resolves.toMatchObject({
       outcome: "stale_turn",
     });
@@ -2314,7 +2358,8 @@ describe("truncation priorities", () => {
     expect(output.diffs.length).toBeGreaterThan(0);
     expect(output.omittedDiffCount).toBe(2_000 - output.diffs.length);
     expect(output.tools).toEqual([]);
-    expect(output.text).toContain("END");
+    // All of the text goes before any file does, and none of it comes back at a file's cost.
+    expect(output.text).toBe("");
   });
 
   it.each([
@@ -2683,6 +2728,12 @@ describe("combined watch", () => {
           "session.tool.progress",
           "session.text.ended",
           "session.usage.updated",
+          "session.step.started",
+          "session.step.ended",
+          "session.step.failed",
+          "session.compaction.started",
+          "session.compaction.ended",
+          "session.compaction.failed",
         ]) {
           fake.emit(type, sessionID);
         }
@@ -3197,7 +3248,7 @@ describe("turn detail", () => {
 
     const output = await status(turn);
 
-    expect(output.parts.map((part) => part.id)).toEqual(["a", "call_1", "b"]);
+    expect(output.parts.map((part) => part.id)).toEqual([turn.messageID, "a", "call_1", "b"]);
     expect(output.tools.map((call) => call.id)).toEqual(["call_1"]);
   });
 
@@ -3334,14 +3385,11 @@ describe("turns that need input", () => {
     fake.reply(turn.sessionID, { text: "the plan" });
     const tools = Array.from({ length: 400 }, (_, index) => tool(`call_${index}`));
     fake.reply(turn.sessionID, { text: "", tools });
-    fake.setDiffs(
-      turn.sessionID,
-      Array.from({ length: 200 }, (_, index) => ({ ...diff, file: `src/${index}.ts` })),
-    );
 
     const output = await status({ ...turn, maxBytes: 8_000 });
 
-    expect(output.tools).toEqual([]);
+    // The oldest calls go, and the text written before them stays.
+    expect(output.omittedToolCount).toBeGreaterThan(0);
     expect(output.text).toBe("the plan");
     expectConsistent(output);
   });
@@ -3661,5 +3709,641 @@ describe("serialized session changes", () => {
     await expect(
       run(startTurn({ prompt: "next", directory: workspace, sessionID: turn.sessionID })),
     ).resolves.toMatchObject({ sessionID: turn.sessionID });
+  });
+});
+
+describe("prompts in a turn", () => {
+  const userParts = ({ parts }: StatusDetailOutput) => parts.filter((part) => part.type === "user");
+
+  it("opens a turn with its prompt, which is not part of its text", async () => {
+    const sessionID = fake.addSession(workspace);
+    const messageID = fake.beginTurn(sessionID, "Fix the parser");
+    fake.reply(sessionID, { text: "done" });
+    fake.finishTurn(sessionID);
+
+    const output = await status({ sessionID, messageID });
+    const waited = await run(waitForTurn({ sessionID, messageID }));
+
+    expect(output.parts[0]).toMatchObject({ type: "user", id: messageID, text: "Fix the parser" });
+    expect(output.text).toBe("done");
+    expect(waited.text).toBe("done");
+    expect(waited).not.toHaveProperty("parts");
+    expect(waited).not.toHaveProperty("turns");
+  });
+
+  it("shows a queued prompt as such on its own turn", async () => {
+    const sessionID = fake.addSession(workspace);
+    fake.beginTurn(sessionID, "first");
+    const messageID = fake.enqueueTurn(sessionID, "and then this");
+
+    const output = await status({ sessionID, messageID });
+
+    expect(output.parts).toMatchObject([
+      { type: "user", id: messageID, text: "and then this", queued: true },
+    ]);
+    expect(output.turns?.map((turn) => turn.preview)).toEqual(["first"]);
+  });
+
+  it("clips a long queued prompt", async () => {
+    const sessionID = fake.addSession(workspace);
+    fake.enqueueTurn(sessionID, "p".repeat(MAX_USER_PART_CHARS + 1));
+
+    const [part] = userParts(await status({ sessionID }));
+
+    expect(part).toMatchObject({ clipped: true, queued: true });
+    expect(part?.text).toHaveLength(MAX_USER_PART_CHARS + 1);
+  });
+
+  it("adds a steered prompt to the end of the turn it joined", async () => {
+    const sessionID = fake.addSession(workspace);
+    const first = fake.beginTurn(sessionID, "first");
+    fake.reply(sessionID, { text: "before steering" });
+    const steered = fake.beginTurn(sessionID, "also this");
+    fake.reply(sessionID, { text: "after steering" });
+    fake.finishTurn(sessionID);
+
+    const output = await status({ sessionID, messageID: first });
+    const followUp = await status({ sessionID, messageID: steered });
+
+    expect(userParts(output).map((part) => part.id)).toEqual([first, steered]);
+    expect(output.parts.at(-1)).toMatchObject({ id: steered });
+    expect(output.text).toBe("before steering");
+    expect(userParts(followUp).map((part) => part.id)).toEqual([steered]);
+  });
+
+  it("outlines every delivered turn with a clean preview and its state", async () => {
+    const sessionID = fake.addSession(workspace);
+    const first = fake.beginTurn(sessionID, "## Fix **the** parser\nwith care");
+    fake.finishTurn(sessionID, "failed", "boom");
+    const second = fake.beginTurn(sessionID, "- try `again`");
+    fake.askPermission(sessionID, permission);
+
+    const output = await status({ sessionID });
+
+    expect(output.turns).toMatchObject([
+      { messageID: first, preview: "Fix the parser", state: "failed" },
+      { messageID: second, preview: "try again", state: "needs_input" },
+    ]);
+    expect(output).not.toHaveProperty("omittedTurnCount");
+  });
+
+  it("outlines only the newest turns and counts the rest", async () => {
+    const sessionID = fake.addSession(workspace);
+    for (let index = 0; index < MAX_TURN_OUTLINES + 3; index++) {
+      fake.beginTurn(sessionID, `task ${index}`);
+      fake.finishTurn(sessionID);
+    }
+
+    const output = await status({ sessionID });
+
+    expect(output.turns).toHaveLength(MAX_TURN_OUTLINES);
+    expect(output.turns?.[0]?.preview).toBe("task 3");
+    expect(output.omittedTurnCount).toBe(3);
+  });
+
+  it("outlines nothing for a session without a delivered prompt", async () => {
+    const sessionID = fake.addSession(workspace);
+
+    await expect(status({ sessionID })).resolves.not.toHaveProperty("turns");
+  });
+});
+
+/** An assistant step carrying `fields`, as OpenCode records retries and errors. */
+function step(sessionID: string, fields: Partial<RawTurnMessage>): string {
+  const id = fake.reply(sessionID, { text: "" });
+  amendments.set(id, fields);
+  return id;
+}
+
+const retryIn = (delayMs: number, fields: Partial<RetryView> = {}): RetryView => ({
+  attempt: 1,
+  at: Date.now() + delayMs,
+  message: "Rate limit exceeded",
+  type: "rate_limit",
+  status: 429,
+  ...fields,
+});
+
+describe("a turn retrying its provider", () => {
+  function retrying(retry: RetryView) {
+    const turn = runningTurn();
+    step(turn.sessionID, { retry });
+    // Still executing: it waits out the retry's delay.
+    fake.setActive(turn.sessionID, true);
+    return turn;
+  }
+
+  it("says so, with the retry and its error", async () => {
+    const retry = retryIn(5_000);
+    const turn = retrying(retry);
+
+    const output = await status(turn);
+
+    expect(output).toMatchObject({
+      state: "retrying",
+      retry,
+      error: "Rate limit exceeded",
+      errorStatus: 429,
+      turns: [{ messageID: turn.messageID, state: "retrying" }],
+    });
+    expect(output).not.toHaveProperty("completedAt");
+    expect((await status(turn)).version).toBe(output.version);
+  });
+
+  it("needs input first", async () => {
+    const turn = retrying(retryIn(5_000));
+    fake.askPermission(turn.sessionID, permission);
+
+    const output = await status(turn);
+
+    expect(output.state).toBe("needs_input");
+    expect(output).not.toHaveProperty("retry");
+  });
+
+  it.each([
+    ["completed", { completedAt: 1 }],
+    ["followed by a newer step", {}],
+  ])("is over once the step is %s", async (label, fields) => {
+    const turn = runningTurn();
+    step(turn.sessionID, { retry: retryIn(5_000), ...fields });
+    if (label !== "completed") fake.reply(turn.sessionID, { text: "through" });
+
+    await expect(status(turn)).resolves.toMatchObject({ state: "running", error: null });
+  });
+
+  it("wakes a long poll when the retry is scheduled", async () => {
+    const turn = runningTurn();
+    const first = await status(turn);
+
+    const { value, elapsedMs } = await ringDuring(
+      () => status({ ...turn, afterVersion: first.version, waitMs: 2000 }),
+      () => {
+        step(turn.sessionID, { retry: retryIn(5_000) });
+        fake.emit("session.retry.scheduled", turn.sessionID);
+      },
+    );
+
+    expect(value).toMatchObject({ state: "retrying", unchanged: false });
+    expect(elapsedMs).toBeLessThan(1_000);
+  });
+
+  it.each([
+    ["a long delay", () => retryIn(STALLED_RETRY_WAIT_MS + 30_000)],
+    ["repeated attempts", () => retryIn(1_000, { attempt: STALLED_RETRY_ATTEMPTS })],
+    ["refused credentials", () => retryIn(1_000, { status: 401 })],
+    ["refused payment", () => retryIn(1_000, { status: 402 })],
+    ["a forbidden request", () => retryIn(1_000, { status: 403 })],
+  ])("ends a wait at once on %s", async (_label, make) => {
+    const retry = make();
+    const turn = retrying(retry);
+
+    const { value, elapsedMs } = await timed(run(waitForTurn({ ...turn, timeoutSeconds: 5 })));
+
+    expect(value).toMatchObject({
+      state: "retrying",
+      retry,
+      error: retry.message,
+      errorStatus: retry.status,
+      timedOut: false,
+    });
+    expect(elapsedMs).toBeLessThan(1_000);
+  });
+
+  it.each([
+    ["a short retry", false],
+    ["a stalled retry already seen", true],
+  ])("keeps waiting through %s", async (_label, seen) => {
+    const retry = retryIn(1_000, seen ? { status: 401 } : {});
+    const turn = retrying(retry);
+
+    const output = await run(
+      waitForTurn({ ...turn, timeoutSeconds: 1, ...(seen ? { afterRetryAt: retry.at } : {}) }),
+    );
+
+    expect(output).toMatchObject({ state: "retrying", timedOut: true });
+  });
+
+  it("wakes a wait again on a later stalled retry", async () => {
+    const seen = retryIn(1_000, { attempt: STALLED_RETRY_ATTEMPTS });
+    const turn = retrying(seen);
+
+    const { value } = await ringDuring(
+      () => run(waitForTurn({ ...turn, timeoutSeconds: 10, afterRetryAt: seen.at })),
+      () => {
+        step(turn.sessionID, { retry: { ...seen, at: seen.at + 1, attempt: seen.attempt + 1 } });
+        fake.emit("session.retry.scheduled", turn.sessionID);
+      },
+    );
+
+    expect(value).toMatchObject({ state: "retrying", timedOut: false });
+    expect(value.retry?.at).toBe(seen.at + 1);
+  });
+});
+
+describe("a turn that stopped without an end marker", () => {
+  const failure = { error: "Quota exceeded", errorStatus: 429 };
+
+  function stopped(fields: Partial<RawTurnMessage>) {
+    const turn = runningTurn();
+    step(turn.sessionID, fields);
+    fake.setActive(turn.sessionID, false);
+    return turn;
+  }
+
+  it("is failed, with the step's error and time", async () => {
+    const completedAt = Date.now() + 60_000;
+    const turn = stopped({ ...failure, completedAt });
+
+    const output = await status(turn);
+    const waited = await run(waitForTurn({ ...turn, timeoutSeconds: 5 }));
+
+    const expected = { state: "failed", error: "Quota exceeded", errorStatus: 429 };
+    expect(output).toMatchObject({ ...expected, turns: [{ state: "failed" }] });
+    expect(output.completedAt).toBe(completedAt);
+    expect(waited).toMatchObject({ ...expected, timedOut: false });
+  });
+
+  it.each([
+    ["a step that finished in error", { finish: "error" }],
+    ["a failed compaction", { type: "compaction", compactionStatus: "failed" as const }],
+  ])("is failed after %s", async (_label, fields) => {
+    await expect(status(stopped(fields))).resolves.toMatchObject({ state: "failed" });
+  });
+
+  it("is running while the session is still executing", async () => {
+    const turn = runningTurn();
+    step(turn.sessionID, failure);
+
+    await expect(status(turn)).resolves.toMatchObject({ state: "running", error: null });
+  });
+
+  it("is running once another execution has started", async () => {
+    const turn = stopped(failure);
+    fake.startExecution(turn.sessionID);
+    fake.setActive(turn.sessionID, false);
+
+    await expect(status(turn)).resolves.toMatchObject({ state: "running" });
+  });
+
+  it("is running without an error", async () => {
+    await expect(status(stopped({}))).resolves.toMatchObject({ state: "running" });
+  });
+
+  it("has nothing left to cancel", async () => {
+    const turn = stopped(failure);
+
+    const output = await run(cancelTurn(turn));
+
+    expect(output).toMatchObject({ outcome: "already_completed", state: "failed" });
+    expect(fake.interrupts).toEqual([]);
+  });
+
+  it("reports the status of a failure that did record its end", async () => {
+    const turn = runningTurn();
+    step(turn.sessionID, failure);
+    fake.finishTurn(turn.sessionID, "failed");
+
+    await expect(status(turn)).resolves.toMatchObject({
+      state: "failed",
+      error: "Quota exceeded",
+      errorStatus: 429,
+    });
+  });
+});
+
+describe("the byte budget of prompts, notices, retries and the outline", () => {
+  it.each([MIN_RESULT_BYTES, 8_000, 32_000])("fits %i bytes", async (maxBytes) => {
+    const sessionID = fake.addSession(workspace);
+    for (let index = 0; index < MAX_TURN_OUTLINES + 1; index++) {
+      fake.beginTurn(sessionID, `task ${index} ${"word ".repeat(100)}`);
+      fake.finishTurn(sessionID);
+    }
+    const messageID = fake.beginTurn(sessionID, "漢".repeat(MAX_USER_PART_CHARS));
+    step(sessionID, {
+      type: "compaction",
+      parts: [{ type: "notice", id: "msg_notice", level: "error", text: "n".repeat(2_000) }],
+    });
+    step(sessionID, { retry: retryIn(5_000, { message: "漢".repeat(2_000) }) });
+    for (let index = 0; index < 20; index++) fake.enqueueTurn(sessionID, "q".repeat(8_000));
+
+    const output = await status({ sessionID, maxBytes });
+
+    expect(jsonBytes(output)).toBeLessThanOrEqual(maxBytes);
+    expect(StatusDetailOutputSchema.safeParse(output).success).toBe(true);
+    expect(output).toMatchObject({ messageID, state: "retrying", truncated: true });
+    const listed = output.turns?.length ?? 0;
+    expect(listed + (output.omittedTurnCount ?? 0)).toBe(MAX_TURN_OUTLINES + 2);
+    expect(output.turns?.at(-1)?.messageID ?? messageID).toBe(messageID);
+  });
+});
+
+describe("session titles", () => {
+  it.each([
+    ["## \nFix bug", "Fix bug"],
+    ["```ts\n---\n![](a.png)\nFix bug", "Fix bug"],
+    ["> - ![logo](a.png) see [the docs](https://x.y/a_(b))", "logo see the docs"],
+    ["[[nested](a)](b)", "nested"],
+    ["``- # quoted``", "quoted"],
+    ["**Fix** *the* bug", "Fix the bug"],
+    ["Fix __init__.py", "Fix __init__.py"],
+    ["src/**/*.ts", "src/**/*.ts"],
+    ["foo__bar__baz", "foo__bar__baz"],
+    ["2024. was a year", "2024. was a year"],
+    ["Delete *.log and tmp* files", "Delete *.log and tmp* files"],
+    ["Fix `**__init__** now`", "Fix **__init__** now"],
+  ])("cleans %j once and for all", (raw, expected) => {
+    expect(cleanSessionTitle(raw)).toBe(expected);
+    expect(cleanSessionTitle(expected)).toBe(expected);
+  });
+
+  it("is empty when no line says anything", () => {
+    expect(cleanSessionTitle("## \n```\n> \n---")).toBe("");
+  });
+
+  it("never leaves a lone surrogate, however it cuts", () => {
+    for (let maxChars = 2; maxChars <= 12; maxChars++) {
+      const title = cleanSessionTitle("😀".repeat(20), maxChars);
+
+      expect(title.isWellFormed()).toBe(true);
+      expect(title.length).toBeLessThanOrEqual(maxChars);
+      expect(cleanSessionTitle(title, maxChars)).toBe(title);
+    }
+    expect(cleanSessionTitle(`${"a".repeat(319)}😀`, 400).isWellFormed()).toBe(true);
+  });
+
+  it.each([
+    ["open brackets", "[".repeat(50_000)],
+    ["open emphasis", " *a".repeat(30_000)],
+    ["open images", "![".repeat(30_000)],
+    ["open links", "[a](".repeat(20_000)],
+    ["backticks", "`a".repeat(30_000)],
+    ["nested links", `${"[".repeat(20_000)}a${"](u)".repeat(20_000)}`],
+    ["empty headings", "## \n".repeat(20_000)],
+  ])("reads adversarial %s without backtracking over them", async (_label, raw) => {
+    const { elapsedMs } = await timed(Promise.resolve().then(() => cleanSessionTitle(raw)));
+
+    expect(elapsedMs).toBeLessThan(100);
+  });
+});
+
+describe("a session OpenCode stopped during a provider retry", () => {
+  function crashed() {
+    const turn = runningTurn();
+    const retry = retryIn(5_000);
+    step(turn.sessionID, { retry });
+    fake.setActive(turn.sessionID, false);
+    return { turn, retry };
+  }
+
+  it("is failed, saying what the provider said", async () => {
+    const { turn, retry } = crashed();
+
+    const output = await status(turn);
+
+    expect(output).toMatchObject({
+      state: "failed",
+      error: retry.message,
+      errorStatus: 429,
+      turns: [{ state: "failed" }],
+    });
+    expect(output).not.toHaveProperty("retry");
+    expect(output.completedAt).toBeDefined();
+  });
+
+  it("ends a wait at once and leaves nothing to cancel", async () => {
+    const { turn, retry } = crashed();
+
+    const { value, elapsedMs } = await timed(run(waitForTurn({ ...turn, timeoutSeconds: 5 })));
+    const cancelled = await run(cancelTurn(turn));
+
+    expect(value).toMatchObject({ state: "failed", error: retry.message, timedOut: false });
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(cancelled).toMatchObject({ outcome: "already_completed", state: "failed" });
+    expect(fake.interrupts).toEqual([]);
+  });
+
+  it("is not failed once another execution has started", async () => {
+    const { turn } = crashed();
+    fake.startExecution(turn.sessionID);
+    fake.setActive(turn.sessionID, false);
+
+    await expect(status(turn)).resolves.not.toMatchObject({ state: "failed" });
+  });
+
+  it("fails a follow-up left waiting, which stays queued", async () => {
+    const { turn } = crashed();
+    const messageID = fake.enqueueTurn(turn.sessionID, "next");
+
+    const output = await status({ sessionID: turn.sessionID, messageID });
+
+    expect(output).toMatchObject({ state: "failed", queued: true, errorStatus: 429 });
+  });
+});
+
+describe("a follow-up queued behind a retrying turn", () => {
+  function behind(retry: RetryView) {
+    const running = runningTurn();
+    step(running.sessionID, { retry });
+    const messageID = fake.enqueueTurn(running.sessionID, "next");
+    return { sessionID: running.sessionID, messageID };
+  }
+
+  it("is retrying with it, and wakes a wait on a stalled retry", async () => {
+    const retry = retryIn(1_000, { attempt: STALLED_RETRY_ATTEMPTS });
+    const turn = behind(retry);
+
+    const output = await status(turn);
+    const { value, elapsedMs } = await timed(run(waitForTurn({ ...turn, timeoutSeconds: 5 })));
+
+    expect(output).toMatchObject({ state: "retrying", queued: true, retry });
+    expect(value).toMatchObject({ state: "retrying", queued: true, retry, timedOut: false });
+    expect(elapsedMs).toBeLessThan(1_000);
+  });
+
+  it("needs input first", async () => {
+    const turn = behind(retryIn(1_000));
+    fake.askPermission(turn.sessionID, permission);
+
+    await expect(status(turn)).resolves.toMatchObject({ state: "needs_input", queued: true });
+  });
+});
+
+describe("what waits behind a turn named by messageID", () => {
+  it("is shown after its replies", async () => {
+    const turn = runningTurn();
+    fake.reply(turn.sessionID, { text: "working" });
+    const queued = fake.enqueueTurn(turn.sessionID, "next");
+
+    const output = await status(turn);
+
+    expect(output).toMatchObject({ messageID: turn.messageID, queued: false, state: "running" });
+    expect(output.parts.at(-1)).toMatchObject({ type: "user", id: queued, queued: true });
+  });
+
+  it("is not added to a turn that has ended", async () => {
+    const turn = runningTurn();
+    fake.finishTurn(turn.sessionID, "failed", "boom");
+    fake.enqueueTurn(turn.sessionID, "next");
+
+    const output = await status(turn);
+
+    expect(output.parts.map((part) => part.id)).toEqual([turn.messageID]);
+  });
+});
+
+describe("the outline read from an earlier turn", () => {
+  function later(fields: Partial<RawTurnMessage>) {
+    const earlier = runningTurn();
+    fake.finishTurn(earlier.sessionID);
+    fake.beginTurn(earlier.sessionID, "later");
+    step(earlier.sessionID, fields);
+    return earlier;
+  }
+
+  it.each([
+    ["on an error", () => ({ error: "Quota exceeded" })],
+    ["during a retry", () => ({ retry: retryIn(5_000) })],
+  ])("says the latest turn failed when it stopped %s", async (_label, fields) => {
+    const earlier = later(fields());
+    fake.setActive(earlier.sessionID, false);
+
+    const output = await status(earlier);
+
+    expect(output).toMatchObject({ state: "succeeded", error: null });
+    expect(output.turns?.map((turn) => turn.state)).toEqual(["succeeded", "failed"]);
+  });
+
+  it("says the latest turn is retrying while the session is executing", async () => {
+    const earlier = later({ retry: retryIn(5_000) });
+
+    const output = await status(earlier);
+
+    expect(output.turns?.map((turn) => turn.state)).toEqual(["succeeded", "retrying"]);
+  });
+});
+
+describe("a session list showing a retry", () => {
+  /** Lists every session in `state`, which the fake cannot tell by itself. */
+  function listedAs(state: () => "running" | "retrying"): void {
+    const { listSessions } = fake;
+    Object.assign(fake, {
+      listSessions: (...args: Parameters<typeof listSessions>) =>
+        listSessions(...args).pipe(
+          Effect.map((sessions) => sessions.map((session) => ({ ...session, state: state() }))),
+        ),
+    });
+  }
+
+  it.each(["session.step.started", "session.step.ended"])(
+    "is read again on %s, in a long poll and in a watch",
+    async (type) => {
+      let state: "running" | "retrying" = "retrying";
+      listedAs(() => state);
+      const sessionID = fake.addSession(workspace, { rootConversationID: "conv_a" });
+      const polled = await list("conv_a");
+      const watching = await watch("conv_a", {});
+
+      const calls: (() => Promise<{ readonly unchanged: boolean }>)[] = [
+        () => list("conv_a", { afterVersion: polled.version, waitMs: 3_000 }),
+        () => watch("conv_a", { afterListVersion: watching.listVersion, waitMs: 3_000 }),
+      ];
+      for (const call of calls) {
+        state = "retrying";
+        await list("conv_a");
+        const { value, elapsedMs } = await ringDuring(call, () => {
+          state = "running";
+          fake.emit(type, sessionID);
+        });
+
+        expect(value).toMatchObject({ unchanged: false, sessions: [{ state: "running" }] });
+        expect(elapsedMs).toBeLessThan(1_500);
+      }
+    },
+  );
+
+  it("ignores the steps of a session that is not retrying", async () => {
+    const sessionID = fake.addSession(workspace, { rootConversationID: "conv_a" });
+    const first = await list("conv_a");
+    fake.listRequests.length = 0;
+
+    await ringDuring(
+      () => list("conv_a", { afterVersion: first.version, waitMs: 300 }),
+      () => fake.emit("session.step.started", sessionID),
+    );
+
+    // The first read, the one after subscribing and the last look before the heartbeat.
+    expect(fake.listRequests).toHaveLength(3);
+  });
+});
+
+describe("the byte budget of follow-up prompts", () => {
+  it("drops the oldest of them before any text or file", () => {
+    const followUp = (index: number) =>
+      userPart(`msg_next_${index}`, `${index} ${"q".repeat(600)}`, index, true);
+    const answer = "a".repeat(400);
+    const input: StatusDetailOutput = {
+      mode: "detail",
+      sessionID: "ses_1",
+      messageID: "msg_1",
+      title: "Follow-ups",
+      version: "v1",
+      unchanged: false,
+      state: "running",
+      queued: false,
+      directory: "/work/repo",
+      startedAt: 1,
+      updatedAt: 2,
+      parts: [
+        userPart("msg_1", "the task", 1),
+        { type: "text", id: "text:1", text: answer },
+        ...Array.from({ length: 20 }, (_, index) => followUp(index)),
+      ],
+      tools: [],
+      text: answer,
+      diffs: Array.from({ length: 5 }, (_, index) => ({ ...diff, file: `src/${index}.ts` })),
+      diffFailed: false,
+      pendingPermissions: [],
+      pendingForms: [],
+      tokens: TOKENS,
+      cost: COST,
+      error: null,
+      truncated: false,
+    };
+
+    const output = Effect.runSync(truncateStatusPayload(input, MIN_RESULT_BYTES));
+
+    expect(jsonBytes(output)).toBeLessThanOrEqual(MIN_RESULT_BYTES);
+    expect(output.text).toBe(answer);
+    expect(output.diffs).toHaveLength(5);
+    const prompts = output.parts.flatMap((part) => (part.type === "user" ? [part.id] : []));
+    expect(prompts.length).toBeGreaterThan(1);
+    expect(prompts).toEqual([
+      "msg_1",
+      ...Array.from(
+        { length: prompts.length - 1 },
+        (_, i) => `msg_next_${21 - prompts.length + i}`,
+      ),
+    ]);
+  });
+
+  it("cuts an oversized retry type instead of failing", () => {
+    const base = {
+      sessionID: "ses_1",
+      messageID: "msg_1",
+      directory: "/work/repo",
+      tools: [],
+      diffs: [],
+      text: "",
+      error: null,
+      pendingPermissions: [],
+      pendingForms: [],
+      truncated: false,
+      retry: retryIn(1_000, { type: "x".repeat(50_000) }),
+    };
+
+    const output = Effect.runSync(truncateStatusPayload(base, MIN_RESULT_BYTES));
+
+    expect(jsonBytes(output)).toBeLessThanOrEqual(MIN_RESULT_BYTES);
+    expect(output.retry.type.length).toBeLessThan(200);
   });
 });

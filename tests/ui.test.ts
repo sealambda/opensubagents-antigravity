@@ -2,7 +2,7 @@
 // @vitest-environment happy-dom
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import opencodeDarkUrl from "../assets/opencode-logo-dark.svg";
 import opencodeLightUrl from "../assets/opencode-logo-light.svg";
 import sealambdaDarkUrl from "../assets/sealambda-logo-dark.svg";
@@ -24,15 +24,18 @@ import type {
   TurnPart,
 } from "../src/shared/schema.js";
 import { createAppController, type HostApp } from "../src/ui/controller.js";
+import { DIFF_FOLD_ROWS, parseDiff } from "../src/ui/diff.js";
 import {
   externalUrl,
-  formatCostLabel,
+  formatCost,
   formatDuration,
+  formatTokens,
   isTerminalState,
   validateFileUri,
+  workspaceRelative,
 } from "../src/ui/helpers.js";
 import { type RenderCallbacks, renderInlineCard, renderSidePane } from "../src/ui/render.js";
-import { groupSessions } from "../src/ui/sessions.js";
+import { defaultSession, groupSessions } from "../src/ui/sessions.js";
 
 const UI_DIR = path.resolve(import.meta.dirname, "../src/ui");
 
@@ -184,15 +187,32 @@ describe("externalUrl", () => {
 });
 
 describe("formatting", () => {
-  it.each([0, -1, Number.NaN])("labels a cost of %s as not reported", (cost) => {
-    expect(formatCostLabel(cost)).toBe("Cost not reported");
+  it.each([0, -1, Number.NaN])("has no label for a cost of %s", (cost) => {
+    expect(formatCost(cost)).toBeNull();
   });
 
   it.each([
     [0.04, "$0.04"],
     [0.0425, "$0.0425"],
   ])("labels a cost of %s in dollars", (cost, label) => {
-    expect(formatCostLabel(cost)).toBe(label);
+    expect(formatCost(cost)).toBe(label);
+  });
+
+  it.each([
+    [10, "10"],
+    [18_400, "18.4k"],
+    [1_200_000, "1.2M"],
+  ])("shortens %s tokens", (count, label) => {
+    expect(formatTokens(count)).toBe(label);
+  });
+
+  it.each([
+    ["/work/repo/src/a.ts", "file:///work/repo", "src/a.ts"],
+    ["/work/repo-evil/a.ts", "file:///work/repo", "/work/repo-evil/a.ts"],
+    ["/work/repo/a.ts", undefined, "/work/repo/a.ts"],
+    ["src/a.ts", "file:///work/repo", "src/a.ts"],
+  ])("shows %s under %s as %s", (file, workspace, shown) => {
+    expect(workspaceRelative(file, workspace)).toBe(shown);
   });
 
   it("formats durations as readable, distinct labels", () => {
@@ -222,18 +242,15 @@ describe("groupSessions", () => {
   const ids = (group: readonly SessionSummary[]) => group.map((session) => session.sessionID);
   const none = { held: new Set<string>(), previousActive: [] };
 
-  it("separates unfinished sessions and sorts by the chosen time, newest first", () => {
-    const byActivity = groupSessions(sessions, { ...none, sort: "activity" });
-    const byCreation = groupSessions(sessions, { ...none, sort: "created" });
+  it("separates unfinished sessions, latest activity first", () => {
+    const groups = groupSessions(sessions, none);
 
-    expect(ids(byActivity.active)).toEqual(["blocked", "old_run"]);
-    expect(ids(byActivity.completed)).toEqual(["done"]);
-    expect(ids(byCreation.active)).toEqual(["old_run", "blocked"]);
+    expect(ids(groups.active)).toEqual(["blocked", "old_run"]);
+    expect(ids(groups.completed)).toEqual(["done"]);
   });
 
   it("keeps a held session that finished in its place", () => {
     const groups = groupSessions(sessions, {
-      sort: "activity",
       held: new Set(["done"]),
       previousActive: ["blocked", "done", "old_run"],
     });
@@ -241,6 +258,105 @@ describe("groupSessions", () => {
     expect(ids(groups.active)).toEqual(["blocked", "done", "old_run"]);
     expect(groups.completed).toEqual([]);
   });
+
+  it.each([
+    ["the latest unfinished session", sessions, [], "blocked"],
+    [
+      "a retrying one over a later finished one",
+      [
+        summary("done", "succeeded", { activityAt: 9 }),
+        summary("again", "retrying", { activityAt: 1 }),
+      ],
+      [],
+      "again",
+    ],
+    [
+      "the latest of all when all have finished",
+      [summary("old", "failed", { activityAt: 1 }), summary("new", "succeeded", { activityAt: 2 })],
+      [],
+      "new",
+    ],
+    ["another one than a session found gone", sessions, ["blocked"], "old_run"],
+    ["nothing from an empty list", [], [], undefined],
+  ] as const)("opens %s unasked", (_label, listed, skip, expected) => {
+    expect(defaultSession(listed, new Set(skip))).toBe(expected);
+  });
+});
+
+describe("parseDiff", () => {
+  const code = (patch: string) =>
+    parseDiff(patch).map((row) =>
+      "oldLine" in row ? [row.kind, row.oldLine, row.newLine, row.text] : [row.kind, row.text],
+    );
+
+  it("counts hunk lines, so that removed `--` comments are not file headers", () => {
+    const patch = [
+      "--- a/q.sql",
+      "+++ b/q.sql",
+      "@@ -10,3 +10,3 @@ SELECT",
+      " keep",
+      "--- old comment",
+      "+++ new comment",
+      " tail",
+      "",
+    ].join("\n");
+
+    expect(code(patch)).toEqual([
+      ["hunk", "@@ -10,3 +10,3 @@ SELECT"],
+      ["context", 10, 10, "keep"],
+      ["del", 11, null, "-- old comment"],
+      ["add", null, 11, "++ new comment"],
+      ["context", 12, 12, "tail"],
+    ]);
+  });
+
+  it("numbers several hunks, omitted counts and the missing newline note", () => {
+    const patch = [
+      "@@ -1 +1 @@",
+      "-a",
+      "\\ No newline at end of file",
+      "+b",
+      "@@ -5,0 +6,2 @@",
+      "+c",
+      "+d",
+    ].join("\n");
+
+    expect(code(patch)).toEqual([
+      ["hunk", "@@ -1 +1 @@"],
+      ["del", 1, null, "a"],
+      ["note", "No newline at end of file"],
+      ["add", null, 1, "b"],
+      ["hunk", "@@ -5,0 +6,2 @@"],
+      ["add", null, 6, "c"],
+      ["add", null, 7, "d"],
+    ]);
+  });
+
+  it("reads the next header after a hunk that was cut short", () => {
+    expect(code("@@ -1,9 +1,9 @@\n a\n@@ -20 +20 @@\n+z")).toEqual([
+      ["hunk", "@@ -1,9 +1,9 @@"],
+      ["context", 1, 1, "a"],
+      ["hunk", "@@ -20 +20 @@"],
+      ["add", null, 20, "z"],
+    ]);
+  });
+
+  it("reads a CRLF patch whose blank context line lost its space", () => {
+    expect(code("@@ -1,3 +1,3 @@\r\n a\r\n\r\n-b\r\n+c\r\n")).toEqual([
+      ["hunk", "@@ -1,3 +1,3 @@"],
+      ["context", 1, 1, "a"],
+      ["context", 2, 2, ""],
+      ["del", 3, null, "b"],
+      ["add", null, 3, "c"],
+    ]);
+  });
+
+  it.each(["", "Binary files a/x and b/x differ", "rename from a\nrename to b", "+x"])(
+    "finds no hunks in %j",
+    (patch) => {
+      expect(parseDiff(patch)).toEqual([]);
+    },
+  );
 });
 
 describe("source invariants", () => {
@@ -259,6 +375,23 @@ describe("source invariants", () => {
 
   it.each(sources)("keeps %s free of HTML injection and server code", (_name, source) => {
     expect(source).not.toMatch(FORBIDDEN);
+  });
+
+  const SEPARATORS = /[\u00b7\u2014]/;
+
+  it.each(readdirSync(UI_DIR))("keeps %s free of middle dots and em-dashes", (name) => {
+    expect("a \u00b7 b").toMatch(SEPARATORS);
+    expect(readFileSync(path.join(UI_DIR, name), "utf8")).not.toMatch(SEPARATORS);
+  });
+
+  it("turns motion off outside any layer, so that utilities cannot turn it back on", () => {
+    const css = readFileSync(path.join(UI_DIR, "styles.css"), "utf8");
+    const at = css.indexOf("@media (prefers-reduced-motion: reduce)");
+    const before = css.slice(0, at);
+    const depth = before.split("{").length - before.split("}").length;
+
+    expect(at).toBeGreaterThan(-1);
+    expect(depth).toBe(0);
   });
 
   it("mounts both live regions outside the app root", () => {
@@ -321,10 +454,99 @@ describe("colour contrast of the fallback theme", () => {
   }
 
   it("reads every fallback", () => {
-    expect(foregrounds.map((color) => color.name)).toHaveLength(7);
-    expect(backgrounds.map((color) => color.name)).toHaveLength(7);
+    expect(foregrounds.map((color) => color.name)).toHaveLength(6);
+    expect(backgrounds.map((color) => color.name)).toHaveLength(2);
     expect(ring).not.toBeNull();
     expect(contrast("#000", "#fff")).toBeCloseTo(21);
+  });
+
+  const linear = (hex: string) => {
+    const digits =
+      hex.length === 4 ? [...hex.slice(1)].map((d) => d + d) : hex.match(/[\da-f]{2}/g);
+    return (digits ?? []).map((pair) => {
+      const channel = Number.parseInt(pair, 16) / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+  };
+
+  /** https://bottosson.github.io/posts/oklab/ */
+  function oklab(hex: string): number[] {
+    const [r = 0, g = 0, b = 0] = linear(hex);
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return [
+      0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+      1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+      0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    ];
+  }
+
+  /** `color-mix(in oklab, …)` of two hex colours, as hex. */
+  function mix(a: string, share: number, b: string): string {
+    const other = oklab(b);
+    const [light = 0, green = 0, blue = 0] = oklab(a).map(
+      (value, index) => value * share + (other[index] ?? 0) * (1 - share),
+    );
+    const l = (light + 0.3963377774 * green + 0.2158037573 * blue) ** 3;
+    const m = (light - 0.1055613458 * green - 0.0638541728 * blue) ** 3;
+    const s = (light - 0.0894841775 * green - 1.291485548 * blue) ** 3;
+    const channels = [
+      4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+      -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
+    ];
+    return `#${channels
+      .map((channel) => {
+        const clamped = Math.min(1, Math.max(0, channel));
+        const encoded =
+          clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * clamped ** (1 / 2.4) - 0.055;
+        return Math.round(encoded * 255)
+          .toString(16)
+          .padStart(2, "0");
+      })
+      .join("")}`;
+  }
+
+  /** The `[name, first, share, second]` of every `color-mix()` token. */
+  const mixes = [
+    ...css.matchAll(
+      /--color-([\w-]+):\s*color-mix\(\s*in oklab,\s*var\(--color-([\w-]+)\) (\d+)%,\s*var\(--color-([\w-]+)\)/g,
+    ),
+  ].map(([, name = "", first = "", share = "", second = ""]) => ({
+    name,
+    first,
+    share: Number(share) / 100,
+    second,
+  }));
+
+  const mixed = (name: string, theme: 0 | 1) => {
+    const token = mixes.find((candidate) => candidate.name === name);
+    const color = (of: string) =>
+      [...foregrounds, ...backgrounds].find((entry) => entry.name === of)?.colors[theme] ?? "";
+    if (!token) throw new Error(`No color-mix token ${name}`);
+    return mix(color(token.first), token.share, color(token.second));
+  };
+
+  // SC 1.4.11 asks 3:1; on the canvas, where most outlines sit, there is margin to spare.
+  it.each(THEMES)("keeps %s control outlines visible on both surfaces", (_theme, index) => {
+    const against = (name: string) => {
+      const surface = backgrounds.find((color) => color.name === name)?.colors[index] ?? "";
+      return contrast(mixed("line-control", index), surface);
+    };
+
+    expect(against("bg-primary")).toBeGreaterThan(3.5);
+    expect(against("bg-secondary")).toBeGreaterThan(3);
+  });
+
+  it.each(THEMES)("keeps %s text readable on diff and alert tints", (_theme, index) => {
+    const tints = ["diff-add-bg", "diff-del-bg", "diff-hunk-bg", "alert-warning-bg"];
+    for (const tint of [...tints, "alert-danger-bg"]) {
+      for (const name of ["fg-primary", "fg-secondary"]) {
+        const ink = foregrounds.find((color) => color.name === name)?.colors[index] ?? "";
+        expect(contrast(ink, mixed(tint, index)), `${name} on ${tint}`).toBeGreaterThan(4.5);
+      }
+    }
   });
 
   it.each(THEMES)("keeps all %s text at 7:1 or more (AAA)", (_theme, index) => {
@@ -358,7 +580,7 @@ describe("markdown", () => {
   function markdown(source: string, calls: CallbackCall[] = []): HTMLElement {
     const root = newRoot();
     renderInlineCard(root, turn({ parts: [textPart(source)] }), recordingCallbacks(calls));
-    const region = root.querySelector<HTMLElement>('[role="region"][aria-label="Transcript"]');
+    const region = root.querySelector<HTMLElement>('[aria-label="Transcript"]');
     if (!region) throw new Error("No transcript was rendered");
     return region;
   }
@@ -386,7 +608,6 @@ describe("markdown", () => {
       const rail = {
         scoped: true,
         groups: null,
-        sort: "activity" as const,
         completedOpen: null,
         unseen: new Set<string>(),
       };
@@ -499,58 +720,72 @@ describe("markdown", () => {
 describe("raw markdown", () => {
   const SOURCE = "# Title\n\nbody **bold**";
 
-  function card() {
+  function card(raw = false, parts: TurnPart[] = [textPart(SOURCE)]) {
     const root = newRoot();
     const calls: CallbackCall[] = [];
-    renderInlineCard(root, turn({ parts: [textPart(SOURCE)] }), recordingCallbacks(calls));
+    renderInlineCard(root, turn({ parts }), recordingCallbacks(calls), { raw });
     const announced = () => calls.filter((c) => c.name === "onAnnounce").map((c) => c.args);
-    return { root, announced };
+    return { root, calls, announced };
   }
+
+  const transcript = (root: ParentNode) => root.querySelector('[aria-label="Transcript"]');
 
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it("toggles between the rendered text and its source", async () => {
-    const { root } = card();
-    const toggle = button(root, "Raw");
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  it("shows the rendered text, or its source in raw mode", () => {
+    expect(transcript(card().root)?.querySelector("h2")?.textContent).toBe("Title");
 
-    toggle.click();
-    await vi.waitFor(() => expect(toggle.getAttribute("aria-pressed")).toBe("true"));
-    // The mark is for the eye only, so the accessible name stays "Raw".
-    expect(toggle.querySelector('[aria-hidden="true"]')?.textContent).toBe("✓");
-    expect(toggle.textContent).toBe("✓Raw");
-    expect(root.querySelector('[role="region"] pre')?.textContent).toBe(SOURCE);
-    expect(root.querySelector('[role="region"] h2')).toBeNull();
+    const { root } = card(true);
 
-    toggle.click();
-    await vi.waitFor(() =>
-      expect(root.querySelector('[role="region"] h2')?.textContent).toBe("Title"),
-    );
+    expect(transcript(root)?.querySelector("pre")?.textContent).toBe(SOURCE);
+    expect(transcript(root)?.querySelector("h2")).toBeNull();
   });
 
-  it("copies the source and says so", async () => {
-    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
-    const { root, announced } = card();
+  it("offers one raw toggle for the turn, in the overflow menu", () => {
+    const { root, calls } = card(true, [textPart("a"), textPart("b", "text_2")]);
+    const toggles = buttons(root, /Raw markdown/);
 
-    button(root, "Copy raw").click();
+    expect(toggles).toHaveLength(1);
+    expect(toggles[0]?.getAttribute("aria-pressed")).toBe("true");
+    // The mark is for the eye only, so the accessible name stays "Raw markdown".
+    expect(toggles[0]?.querySelector('[aria-hidden="true"]')?.textContent).toBe("✓");
+    const menu = toggles[0]?.closest("details")?.querySelector("summary");
+    expect(menu?.getAttribute("aria-label")).toBe("More actions");
+
+    toggles[0]?.click();
+    expect(calls.map((call) => call.name)).toContain("onToggleRaw");
+  });
+
+  it("copies the prose of the whole turn and says so", async () => {
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    const { root, announced } = card(false, [
+      textPart("first"),
+      toolPart(),
+      textPart("second", "text_2"),
+    ]);
+
+    button(root, "Copy").click();
 
     await vi.waitFor(() => expect(buttons(root, "Copied")).toHaveLength(1));
-    expect(write).toHaveBeenCalledWith(SOURCE);
-    expect(announced()).toEqual(['["Copied raw markdown"]']);
+    expect(write).toHaveBeenCalledWith("first\n\nsecond");
+    expect(announced()).toEqual(['["Copied markdown"]']);
   });
 
   it("selects the source for a manual copy when the clipboard is denied", async () => {
     vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("denied"));
     const { root, announced } = card();
 
-    button(root, "Copy raw").click();
+    button(root, "Copy").click();
 
     await vi.waitFor(() => expect(getSelection()?.toString()).toBe(SOURCE));
-    expect(button(root, "✓Raw").getAttribute("aria-pressed")).toBe("true");
     expect(button(root, /^Press (⌘C|Ctrl\+C)$/)).toBeDefined();
     expect(announced()[0]).toMatch(/Press (⌘C|Ctrl\+C)/);
+  });
+
+  it("offers no Copy without prose", () => {
+    expect(buttons(card(false, [toolPart()]).root, "Copy")).toHaveLength(0);
   });
 
   it.each(["resolves", "rejects"])(
@@ -563,7 +798,7 @@ describe("raw markdown", () => {
         }),
       );
       const { root, announced } = card();
-      button(root, "Copy raw").click();
+      button(root, "Copy").click();
 
       renderInlineCard(root, turn({ sessionID: "ses_2", parts: [textPart("other")] }));
       settle();
@@ -614,12 +849,23 @@ describe("live updates of a card", () => {
     expect(root.querySelector('[class*="flex-col-reverse"]')).toBeNull();
   });
 
+  /** The pane that scrolls the turn, and the transcript inside it. */
+  function scrollers(root: ParentNode) {
+    const box = root.querySelector<HTMLElement>("[data-scroller]");
+    const list = root.querySelector<HTMLElement>('[aria-label="Transcript"]');
+    if (!box || !list) throw new Error("No transcript");
+    return { box, list };
+  }
+
+  /** Effects that add the scroll listener run after the next frame. */
+  const painted = () => new Promise((resolve) => setTimeout(resolve, 50));
+
   it("follows new output until the reader scrolls up", async () => {
     const root = newRoot();
     const parts = [textPart("one")];
     renderInlineCard(root, turn({ parts }));
-    const box = root.querySelector<HTMLElement>('[aria-label="Transcript"]');
-    if (!box) throw new Error("No transcript");
+    await painted();
+    const { box, list } = scrollers(root);
     // Clamps like a browser: no further than the last full view.
     let offset = 0;
     Object.defineProperties(box, {
@@ -647,19 +893,29 @@ describe("live updates of a card", () => {
     button(root, "Jump to latest").click();
     await vi.waitFor(() => expect(buttons(root, "Jump to latest")).toHaveLength(0));
     expect(box.scrollTop).toBe(end);
-    expect(document.activeElement).toBe(box);
+    expect(document.activeElement).toBe(list);
+  });
+
+  it("opens a long turn at its top", () => {
+    const root = newRoot();
+    const scroll = vi.spyOn(Element.prototype, "scrollTop", "set");
+
+    renderInlineCard(root, turn({ parts: [textPart("one")] }));
+
+    expect(scroll).not.toHaveBeenCalled();
+    scroll.mockRestore();
   });
 
   it.each(["summary", "button"])("never scrolls a focused %s out of view", async (selector) => {
     const root = newRoot();
-    const parts = [textPart("one"), toolPart()];
+    const parts = [textPart("one"), toolPart({ clipped: true })];
     renderInlineCard(root, turn({ parts }));
-    const box = root.querySelector<HTMLElement>('[aria-label="Transcript"]');
-    const control = box?.querySelector<HTMLElement>(selector);
-    if (!box || !control) throw new Error(`No ${selector} in the transcript`);
+    const { box, list } = scrollers(root);
+    const control = list.querySelector<HTMLElement>(selector);
+    if (!control) throw new Error(`No ${selector} in the transcript`);
     // Grows with the DOM, so the view still measures itself at the end before the new part lands.
     Object.defineProperties(box, {
-      scrollHeight: { get: () => (box.childElementCount > 2 ? 700 : 500), configurable: true },
+      scrollHeight: { get: () => (list.childElementCount > 2 ? 700 : 500), configurable: true },
       clientHeight: { value: 100, configurable: true },
     });
     box.scrollTop = 400;
@@ -673,15 +929,14 @@ describe("live updates of a card", () => {
 
     button(root, "Jump to latest").click();
     expect(box.scrollTop).toBe(700);
-    expect(document.activeElement).toBe(box);
+    expect(document.activeElement).toBe(list);
   });
 
   it("stays put when what the reader opened grew the transcript", async () => {
     const root = newRoot();
     const parts = [toolPart({ output: "long" })];
     renderInlineCard(root, turn({ parts }));
-    const box = root.querySelector<HTMLElement>('[aria-label="Transcript"]');
-    if (!box) throw new Error("No transcript");
+    const { box } = scrollers(root);
     // Opening a tool call makes the content taller without any scroll event.
     Object.defineProperties(box, {
       scrollHeight: { value: 900, configurable: true },
@@ -703,39 +958,171 @@ describe("card contents", () => {
     return root;
   };
 
-  it("titles the turn under a labelled section with its telemetry", () => {
-    const root = render({ model: "anthropic/claude", state: "needs_input" });
+  it("titles the turn under a labelled section with its top status dashboard", () => {
+    const root = render({ model: "anthropic/claude#high", state: "needs_input" });
     const heading = root.querySelector("h1");
+    const dashboard = root.querySelector('[aria-label="Subagent status"]');
 
     expect(heading?.textContent).toBe("Audit the parser");
     expect(root.querySelector("section")?.getAttribute("aria-labelledby")).toBe(heading?.id);
     expect(root.querySelectorAll("h1")).toHaveLength(1);
-    for (const text of ["Needs input", "anthropic/claude", "$0.04", "Session total"]) {
+    expect(dashboard).not.toBeNull();
+    for (const text of ["Needs input", "anthropic", "claude", "high", "$0.04", "Usage & session"]) {
       expect(root.textContent).toContain(text);
     }
   });
 
-  it("falls back to a generic title", () => {
-    expect(render({ title: "" }).querySelector("h1")?.textContent).toBe("Subagent session");
+  it.each([
+    ["", "ses_1"],
+    ["## Fix the `parser` in [docs](https://example.com)\n\nmore", "Fix the parser in docs"],
+  ])("titles %j as %j", (title, shown) => {
+    expect(render({ title }).querySelector("h1")?.textContent).toBe(shown);
   });
 
   it("freezes the elapsed time at completion", () => {
     const root = render({ state: "succeeded", completedAt: 66_000, updatedAt: 999_000 });
 
-    expect(root.querySelector('[title="Elapsed"]')?.textContent).toBe("Elapsed time: 1m 05s");
+    expect(root.querySelector("[data-elapsed]")?.textContent).toBe("1m 05s");
+    // The `dt` alone names the value, so it is announced once.
+    expect(root.querySelector("[data-elapsed]")?.closest("dd")?.textContent).toBe("1m 05s");
+    expect(root.querySelector('[title="Elapsed"]')).toBeNull();
   });
 
-  it("labels the cost as the session's, not the turn's", () => {
-    expect(render({}).textContent).toContain("Session $0.04");
-    expect(render({ cost: 0 }).textContent).not.toContain("Session Cost");
+  it.each(["![](x)", "## ``"])("titles a turn by its session when %j is all markup", (title) => {
+    expect(render({ title }).querySelector("h1")?.textContent).toBe("ses_1");
+  });
+
+  it.each(["", null])("shows a failure with only an HTTP status and error %j", (error) => {
+    const root = render({ state: "failed", error, errorStatus: 500 });
+
+    expect(root.querySelector("[data-alert]")?.textContent).toBe("HTTP 500 Request failed.");
+  });
+
+  it("measures the dashboard by itself and names the session total on a section", () => {
+    const dashboard = render({}).querySelector("[data-dashboard]");
+
+    expect(dashboard?.classList.contains("@container")).toBe(true);
+    expect(dashboard?.querySelector('section[aria-label="Session total"] > dl')).not.toBeNull();
+    expect(dashboard?.querySelector("dl[aria-label]")).toBeNull();
+  });
+
+  it("keeps the header's state fields apart for a screen reader", () => {
+    vi.useFakeTimers({ now: 200_000 });
+    onTestFinished(() => void vi.useRealTimers());
+
+    const state = render({ queued: true }).querySelector("h1 + div");
+
+    expect(state?.textContent).toBe("●Running, Queued, No output for 3m");
+  });
+
+  describe("top status dashboard", () => {
+    const kpis = (root: HTMLElement) =>
+      root.querySelector("[data-dashboard] > dl")?.textContent ?? "";
+    const breakdown = (root: HTMLElement) =>
+      root.querySelector("[data-dashboard] details")?.textContent ?? "";
+
+    it("renders provider, model, effort, elapsed, tokens, and reported cost at the top", () => {
+      const tokens = {
+        input: 18_000,
+        output: 400,
+        reasoning: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      };
+      const root = render({ model: "anthropic/claude#high", tokens });
+      const text = kpis(root);
+
+      expect(text).toContain("Provideranthropic");
+      expect(text).toContain("Modelclaude");
+      expect(text).toContain("Efforthigh");
+      expect(text).toContain("Tokens18.4k");
+      expect(text).toContain("Cost$0.04");
+    });
+
+    it("leaves an unreported cost to the usage breakdown", () => {
+      const root = render({ cost: 0 });
+
+      expect(kpis(root)).toContain("ModelDefault");
+      expect(kpis(root)).toContain("Tokens10");
+      expect(kpis(root)).not.toContain("Cost");
+      expect(root.textContent).not.toContain("Cost not reported");
+      expect(breakdown(root)).toContain("CostNot reported");
+    });
+
+    it("opens the session totals from Usage & session inside the top dashboard", () => {
+      const root = render({});
+      const usage = root.querySelector<HTMLDetailsElement>("[data-dashboard] details");
+
+      expect(usage?.open).toBe(false);
+      expect(usage?.querySelector("summary")?.textContent).toBe("Usage & session›");
+      expect(usage?.querySelector('[aria-label="Session total"]')).not.toBeNull();
+      for (const entry of [
+        "Input1",
+        "Output2",
+        "Reasoning0",
+        "Cache read3",
+        "Cache write4",
+        "Sessionses_1",
+        "Workspacerepo",
+      ]) {
+        expect(breakdown(root)).toContain(entry);
+      }
+    });
+
+    it("places the status dashboard above the prompt and transcript", () => {
+      const root = render({
+        parts: [
+          { type: "user", id: "u1", text: "Fix the race" },
+          { type: "text", id: "t1", text: "Done." },
+        ],
+      });
+      const dashboard = root.querySelector("[data-dashboard]");
+      const prompt = root.querySelector("[data-prompt]");
+      const stream = root.querySelector('[aria-label="Transcript"]');
+
+      expect(dashboard?.compareDocumentPosition(prompt as Node)).toBe(
+        Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+      expect(dashboard?.compareDocumentPosition(stream as Node)).toBe(
+        Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+    });
   });
 
   it("marks an ordinary queued turn", () => {
-    const badges = (root: HTMLElement) =>
-      [...root.querySelectorAll("span")].filter((span) => span.textContent === "Queued");
+    const status = (root: HTMLElement) => root.querySelector("header")?.textContent ?? "";
 
-    expect(badges(render({ queued: true }))).toHaveLength(1);
-    expect(badges(render({ queued: false }))).toHaveLength(0);
+    expect(status(render({ queued: true }))).toContain("Queued");
+    expect(status(render({ queued: false }))).not.toContain("Queued");
+  });
+
+  it.each([
+    ["running", "●", "Running"],
+    ["retrying", "▲", "Retrying"],
+    ["needs_input", "◆", "Needs input"],
+    ["succeeded", "✓", "Done"],
+    ["failed", "✕", "Failed"],
+    ["interrupted", "■", "Stopped"],
+  ] as const)("says %s in a shape and a word", (state, glyph, word) => {
+    const root = render({ state });
+    const header = root.querySelector("header");
+
+    expect(header?.querySelector('[aria-hidden="true"]')?.textContent).toBe(glyph);
+    expect(header?.textContent).toContain(word);
+  });
+
+  it.each([
+    ["running", 5 * 60_000, "No output for 5m"],
+    ["running", 59_000, null],
+    ["needs_input", 5 * 60_000, null],
+  ] as const)("hints at silence on a %s turn after %i ms", (state, silent, hint) => {
+    const root = newRoot();
+    const updatedAt = 10_000;
+    renderInlineCard(root, turn({ state, updatedAt }), {}, { nowMs: updatedAt + silent });
+    const status = root.querySelector("header")?.textContent ?? "";
+
+    if (hint === null) expect(status).not.toContain("No output");
+    else expect(status).toContain(hint);
   });
 
   it("counts the pending requests the server left out", () => {
@@ -749,35 +1136,27 @@ describe("card contents", () => {
     expect(root.textContent).toContain("+ 1 more pending form in OpenCode");
   });
 
-  it("makes every scrolling code block reachable and named", () => {
-    const patch = { file: "a.ts", status: "modified", additions: 1, deletions: 0, patch: "+x" };
+  it("adds no landmarks or tab stops to blocks, and no nested vertical scrollers", () => {
     const root = render({
       parts: [
-        textPart("```\ncode\n```"),
-        toolPart({ input: "i", output: "o", error: "e", patches: [patch] }),
+        textPart("```\ncode\n```\n\n| a |\n|---|\n| 1 |"),
+        toolPart({ input: "i", output: "o", error: "e" }),
       ],
-      diffs: [patch],
     });
-    const blocks = [...root.querySelectorAll("pre")];
+    const blocks = [...root.querySelectorAll("pre, table, :has(> table)")];
 
-    expect(blocks.map((pre) => pre.getAttribute("aria-label"))).toEqual([
-      "Diff patch",
-      "Code block",
-      "Tool input",
-      "Tool output",
-      "Tool error",
-      "Diff patch",
-    ]);
-    expect(blocks.every((pre) => pre.tabIndex === 0 && pre.getAttribute("role") === "region")).toBe(
-      true,
-    );
+    expect(blocks.length).toBeGreaterThanOrEqual(5);
+    expect(
+      blocks.filter((node) => node.hasAttribute("role") || node.hasAttribute("tabindex")),
+    ).toEqual([]);
+    expect(root.querySelector('[class*="max-h-"]')).toBeNull();
   });
 
   it("explains a turn queued behind one that waits for input", () => {
     const root = render({ state: "needs_input", queued: true });
 
     expect(root.textContent).toContain(
-      "Queued — an earlier turn in this session is waiting for input in OpenCode.",
+      "Queued. An earlier turn in this session is waiting for input in OpenCode.",
     );
   });
 
@@ -802,7 +1181,7 @@ describe("card contents", () => {
     expect(truncated).not.toContain("Diff summary unavailable.");
   });
 
-  it("shows inline patches and why output is bounded", () => {
+  it("shows why a tool's output is bounded, and no patch inside its row", () => {
     const root = render({
       workspaceUri: "file:///work/repo",
       parts: [
@@ -814,17 +1193,17 @@ describe("card contents", () => {
               status: "modified",
               additions: 1,
               deletions: 0,
-              patch: "+x",
+              patch: "@@ -0,0 +1 @@\n+patched",
               fileUri: "file:///work/repo/a.ts",
             },
           ],
         }),
       ],
     });
-    const row = root.querySelector('[role="region"] details');
+    const row = root.querySelector('[aria-label="Transcript"] details');
 
-    expect(row?.querySelector("pre")?.textContent).toBe("+x");
-    expect(row?.querySelector("button")?.textContent).toContain("a.ts");
+    expect(row?.textContent).not.toContain("patched");
+    expect(row?.querySelector("ins, del, button")).toBeNull();
     expect(row?.textContent).toContain("Truncated by OpenCode (exceeded tool output limit).");
   });
 
@@ -858,12 +1237,9 @@ describe("modified files", () => {
       recordingCallbacks(calls),
     );
     const files = root.querySelector<HTMLElement>('[aria-label="Modified files"]');
-    // Clicking everything reaches a chip whatever element it is made of.
-    for (const element of files?.querySelectorAll<HTMLElement>("li > *:first-child") ?? []) {
-      element.click();
-    }
+    for (const element of files?.querySelectorAll<HTMLElement>("button") ?? []) element.click();
     return {
-      actionable: files?.querySelector("button, a") !== null,
+      actionable: buttons(root, "Open").length > 0,
       named: files?.textContent?.includes("src/a.ts"),
       opened: calls.map((call) => call.args),
     };
@@ -885,6 +1261,358 @@ describe("modified files", () => {
     "file:///elsewhere/a.ts",
   ])("only names a file whose URI is %s", (fileUri) => {
     expect(chips(fileUri)).toEqual({ actionable: false, named: true, opened: [] });
+  });
+});
+
+describe("diff view", () => {
+  async function opened(patch: string) {
+    const root = newRoot();
+    const diff = { file: "src/a.ts", status: "modified", additions: 1, deletions: 1, patch };
+    renderInlineCard(root, turn({ diffs: [diff] }));
+    const toggle = root.querySelector<HTMLButtonElement>("button[aria-controls]");
+    toggle?.click();
+    await vi.waitFor(() => expect(toggle?.getAttribute("aria-expanded")).toBe("true"));
+    const panel = document.getElementById(toggle?.getAttribute("aria-controls") ?? "");
+    if (!panel) throw new Error("No diff panel");
+    return { root, panel };
+  }
+
+  const cells = (row: Element) => [...row.children].map((cell) => cell.textContent);
+
+  it("draws both line numbers, a marker and the code of each row", async () => {
+    const { panel } = await opened("@@ -4,2 +4,2 @@\n same\n-old\n+new");
+
+    expect([...panel.querySelectorAll("[data-diff] > div > *")].slice(1).map(cells)).toEqual([
+      ["4", "4", " ", "same"],
+      ["5", "", "−", "old"],
+      ["", "5", "+", "new"],
+    ]);
+    for (const row of panel.querySelectorAll("ins, del")) {
+      expect(row.classList).toContain("no-underline");
+    }
+    expect(panel.querySelector("[data-diff]")?.classList).toContain("overflow-x-auto");
+  });
+
+  it("folds a long diff behind a button that says how much is left", async () => {
+    const added = DIFF_FOLD_ROWS + 4;
+    const { panel } = await opened(`@@ -0,0 +1,${added} @@\n${"+x\n".repeat(added)}`);
+    const rows = () => panel.querySelectorAll("ins").length;
+    // The hunk header is a row too.
+    expect(rows()).toBe(DIFF_FOLD_ROWS - 1);
+
+    button(panel, "Show 5 more lines").click();
+    await vi.waitFor(() => expect(rows()).toBe(added));
+
+    button(panel, "Show fewer lines").click();
+    await vi.waitFor(() => expect(rows()).toBe(DIFF_FOLD_ROWS - 1));
+  });
+
+  it.each([
+    ["", "No line diff to show."],
+    ["Binary files a/x and b/x differ", "Binary or rename-only change; there is no line diff."],
+    ["rename from a\nrename to b", "Binary or rename-only change; there is no line diff."],
+    ["something else", "something else"],
+  ])("describes the patch %j without hunks", async (patch, shown) => {
+    const { panel } = await opened(patch);
+
+    expect(panel.textContent).toBe(shown);
+    expect(panel.querySelector("[data-diff]")).toBeNull();
+  });
+});
+
+describe("turn layout", () => {
+  const user = (text: string, extra: { id?: string; queued?: boolean } = {}): TurnPart => ({
+    type: "user",
+    id: "user_1",
+    text,
+    ...extra,
+  });
+
+  function card(overrides: Partial<StatusDetailOutput>) {
+    const root = newRoot();
+    renderInlineCard(root, turn(overrides));
+    return root;
+  }
+
+  const prompts = (root: ParentNode) => [...root.querySelectorAll("[data-prompt]")];
+
+  it("shows the prompts as plain text, a queued follow-up after the running work", () => {
+    const root = card({
+      parts: [
+        user("**first** <b>x</b>"),
+        user("and then", { id: "user_2", queued: true }),
+        textPart("working"),
+      ],
+    });
+    const stream = root.querySelector('[aria-label="Transcript"]');
+
+    expect(prompts(root).map((node) => node.textContent)).toEqual([
+      "You**first** <b>x</b>",
+      "Queued follow-upand then",
+    ]);
+    expect(root.querySelector("b, strong")).toBeNull();
+    expect(stream?.lastElementChild).toBe(prompts(root)[1]);
+  });
+
+  it.each([
+    ["more than four lines", "1\n2\n3\n4\n5"],
+    ["more than 280 characters", "x".repeat(281)],
+  ])("clamps a prompt of %s", async (_label, text) => {
+    const root = card({ parts: [user(text)] });
+    const shown = () => root.querySelector("[data-prompt] p:nth-of-type(2)")?.textContent;
+    const toggle = button(root, "Show full prompt");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(shown()).not.toBe(text);
+
+    toggle.click();
+
+    await vi.waitFor(() => expect(shown()).toBe(text));
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.textContent).toBe("Show less");
+  });
+
+  it("leaves a short prompt whole", () => {
+    expect(buttons(card({ parts: [user("short")] }), /prompt/)).toHaveLength(0);
+  });
+
+  const step = (id: string, overrides: Partial<ToolCallView> = {}) =>
+    toolPart({ id, startedAt: 1_000, completedAt: 1_100, ...overrides });
+
+  it("folds three or more finished read-only calls into one row", () => {
+    const root = card({
+      parts: [
+        step("a"),
+        step("b"),
+        step("c", { name: "grep" }),
+        step("d", { name: "grep" }),
+        step("e"),
+        step("f"),
+      ],
+    });
+    const groups = root.querySelectorAll("[data-tool-group]");
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.querySelector("summary")?.textContent).toBe("✓6 steps, 4 read, 2 grep, 0.1s");
+    expect(groups[0]?.querySelectorAll("details")).toHaveLength(6);
+  });
+
+  it("keeps a tool call's name, target and duration apart for a screen reader", () => {
+    const root = card({ parts: [step("a", { summary: "needle" })] });
+
+    expect(root.querySelector('[data-focus="tool:a"]')?.textContent).toBe(
+      "✓Done: read, needle, 0.1s›",
+    );
+  });
+
+  it("never cuts a prompt preview inside a surrogate pair", () => {
+    const root = card({ parts: [user(`${"x".repeat(279)}😀tail`)] });
+
+    expect(root.querySelector("[data-prompt]")?.textContent).toContain("x\uFFFD…");
+  });
+
+  it.each([
+    ["two calls", [step("a"), step("b")]],
+    ["a running call in between", [step("a"), step("b"), step("c", { status: "running" })]],
+    ["a failed call in between", [step("a"), step("b", { status: "error" }), step("c")]],
+    ["calls that write", [step("a", { name: "edit" }), step("b", { name: "edit" }), step("c")]],
+  ])("folds nothing for %s", (_label, parts) => {
+    expect(card({ parts }).querySelector("[data-tool-group]")).toBeNull();
+  });
+
+  it("shows a tool's path from the workspace, the file name apart from its directory", () => {
+    const root = card({
+      workspaceUri: "file:///work/repo",
+      parts: [step("a", { summary: "/work/repo/src/ui/a.ts" })],
+    });
+    const path = root.querySelector('[title="src/ui/a.ts"]');
+
+    expect([...(path?.children ?? [])].map((node) => node.textContent)).toEqual([
+      "src/ui/",
+      "a.ts",
+    ]);
+  });
+
+  it("sets an error notice apart from an informational one", () => {
+    const root = card({
+      parts: [
+        { type: "notice", id: "n1", level: "info", text: "Compacted" },
+        { type: "notice", id: "n2", level: "error", text: "Provider refused" },
+      ],
+    });
+
+    expect([...root.querySelectorAll("[data-alert]")].map((node) => node.textContent)).toEqual([
+      "Error: Provider refused",
+    ]);
+    expect(root.textContent).toContain("Compacted");
+  });
+
+  it("lists the changed files once, each with a disclosure and a sibling Open button", () => {
+    const diff = {
+      file: "/work/repo/src/a.ts",
+      status: "added",
+      additions: 3,
+      deletions: 1,
+      patch: "@@ -0,0 +1 @@\n+x",
+      fileUri: "file:///work/repo/src/a.ts",
+    };
+    const root = card({
+      workspaceUri: "file:///work/repo",
+      parts: [toolPart({ patches: [diff] })],
+      diffs: [diff, { ...diff, file: "/work/repo/b.ts", fileUri: null }],
+    });
+    const trays = root.querySelectorAll('[aria-label="Changes"]');
+    const toggles = [...root.querySelectorAll("button[aria-controls]")];
+
+    expect(trays).toHaveLength(1);
+    expect(trays[0]?.querySelector("summary")?.textContent).toBe("2 files changed, +6, −2");
+    expect(toggles.map((toggle) => toggle.getAttribute("aria-expanded"))).toEqual([
+      "false",
+      "false",
+    ]);
+    expect(toggles[0]?.textContent).toBe("▸Aadded: src/a.ts, +3, −1");
+    expect(toggles[0]?.nextElementSibling?.textContent).toBe("Open");
+    expect(toggles[1]?.nextElementSibling).toBeNull();
+    expect(root.querySelector("summary button, button button, [data-diff]")).toBeNull();
+  });
+
+  it("gives every control a target of at least 24px", () => {
+    const root = card({
+      workspaceUri: "file:///work/repo",
+      parts: [user("1\n2\n3\n4\n5"), step("a"), step("b"), step("c")],
+      diffs: [
+        {
+          file: "a.ts",
+          status: "modified",
+          additions: 1,
+          deletions: 0,
+          patch: "",
+          fileUri: "file:///work/repo/a.ts",
+        },
+      ],
+    });
+    const controls = [...root.querySelectorAll("button, summary")];
+
+    expect(controls.length).toBeGreaterThan(8);
+    for (const control of controls) {
+      const classes = [...control.classList];
+      expect(
+        classes.some((name) => name === "min-h-7" || name === "min-h-8"),
+        control.outerHTML,
+      ).toBe(true);
+    }
+  });
+
+  it("enforces DESIGN.md: zero middots or em-dashes, borderless ghost controls, and row safe zones", () => {
+    const root = card({
+      model: "claude-agent/sonnet#high",
+      state: "retrying",
+      queued: true,
+      retry: { attempt: 2, at: 100_000, message: "quota reached", type: "rate_limit", status: 429 },
+      error: "quota reached",
+      errorStatus: 429,
+      workspaceUri: "file:///work/repo",
+      parts: [user("1\n2\n3\n4\n5"), step("a"), step("b"), step("c"), textPart("Reply")],
+      diffs: [
+        {
+          file: "/work/repo/src/a.ts",
+          status: "modified",
+          additions: 4,
+          deletions: 0,
+          patch: "@@ -1 +1 @@\n-a\n+b",
+          fileUri: "file:///work/repo/src/a.ts",
+        },
+      ],
+    });
+
+    expect(root.textContent).not.toMatch(/[·—]/);
+
+    // Secondary inline/row controls use ghost styling (no resting border box).
+    for (const label of ["Show full prompt", "Open", "Copy"]) {
+      expect(button(root, label).classList.contains("border")).toBe(false);
+    }
+    const more = root.querySelector<HTMLElement>('[data-focus="menu:turn"]');
+    expect(more?.classList.contains("border")).toBe(false);
+    // Stop keeps its destructive border.
+    expect(button(root, "Stop").classList.contains("border")).toBe(true);
+    // Changed-file row has vertical safe-zone padding around the Open control.
+    const fileRow = button(root, "Open").parentElement;
+    expect(fileRow?.classList.contains("py-2")).toBe(true);
+
+    // Side pane rail uses >= 8px gap between sibling session cards and zero forbidden separators.
+    const paneRoot = newRoot();
+    renderSidePane(
+      paneRoot,
+      {
+        scoped: true,
+        groups: {
+          active: [
+            summary("ses_1", "running"),
+            { ...summary("ses_2", "retrying"), error: "HTTP 429: quota reached" },
+          ],
+          completed: [summary("ses_3", "succeeded")],
+        },
+        completedOpen: false,
+        unseen: new Set(),
+      },
+      null,
+      {},
+      { selectedSessionID: "ses_1" },
+    );
+    expect(paneRoot.textContent).not.toMatch(/[·—]/);
+    expect(paneRoot.querySelector("nav ul")?.classList.contains("gap-2")).toBe(true);
+  });
+
+  describe("retry alert", () => {
+    const retry = { attempt: 2, at: 100_000, message: "rate limited", type: "api", status: 429 };
+    const alert = (at: number, nowMs: number, status?: number) => {
+      const root = newRoot();
+      const { status: _status, ...rest } = retry;
+      renderInlineCard(
+        root,
+        turn({
+          state: "retrying",
+          retry: { ...rest, at, ...(status === undefined ? {} : { status }) },
+          error: "rate limited",
+        }),
+        {},
+        { nowMs },
+      );
+      const alerts = root.querySelectorAll("[data-alert]");
+      expect(alerts).toHaveLength(1);
+      return [...(alerts[0]?.children ?? [])].map((line) => line.textContent);
+    };
+
+    it("counts down to a retry less than an hour away", () => {
+      const [first, second] = alert(100_000, 58_000, 429);
+
+      expect(first).toMatch(/^▲Retrying \(attempt 2\)Next at \d\d:\d\d \(in 42s\)$/);
+      expect(second).toBe("HTTP 429 rate limited");
+    });
+
+    it("gives only the time of a retry an hour or more away", () => {
+      const [first, second] = alert(3_700_000, 100_000);
+
+      expect(first).toMatch(/^▲Retrying \(attempt 2\)Next at \d\d:\d\d$/);
+      expect(second).toBe("rate limited");
+    });
+
+    it("says that a due retry is under way", () => {
+      expect(alert(100_000, 100_000)[0]).toBe("▲Retrying (attempt 2)Retrying now…");
+    });
+  });
+
+  it("puts the failure above the output, with its HTTP status", () => {
+    const root = card({
+      state: "failed",
+      error: "Invalid key",
+      errorStatus: 401,
+      parts: [textPart("partial")],
+    });
+    const alert = root.querySelector("[data-alert]");
+    const stream = root.querySelector('[aria-label="Transcript"]');
+
+    expect(alert?.textContent).toBe("HTTP 401 Invalid key");
+    expect(alert?.compareDocumentPosition(stream as Node)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 });
 
@@ -956,12 +1684,17 @@ function maliciousDetail(payload: string): StatusDetailOutput {
 }
 
 describe.each(PAYLOADS)("rendering the payload %s", (payload) => {
-  function expectInert(root: HTMLElement): void {
+  /** Diffs are drawn only once opened. */
+  async function openDiffs(root: HTMLElement): Promise<void> {
+    for (const element of root.querySelectorAll<HTMLElement>("button[aria-controls]")) {
+      element.click();
+    }
+    await vi.waitFor(() => expect(root.textContent).toContain(`patch:${payload}`));
+  }
+
+  function expectInert(root: HTMLElement, images: readonly string[]): void {
     expect(root.querySelectorAll("script, svg, iframe")).toHaveLength(0);
-    expect([...root.querySelectorAll("img")].map((image) => image.alt)).toEqual([
-      "OpenCode",
-      "Sealambda",
-    ]);
+    expect([...root.querySelectorAll("img")].map((image) => image.alt)).toEqual(images);
     const handlers = [...root.querySelectorAll("*")]
       .flatMap((element) => element.getAttributeNames())
       .filter((attribute) => attribute.startsWith("on"));
@@ -980,16 +1713,17 @@ describe.each(PAYLOADS)("rendering the payload %s", (payload) => {
     expect(opened.filter((args) => /secret\.txt|repo-evil|passwd/.test(args))).toEqual([]);
   }
 
-  it("stays inert in the inline card", () => {
+  it("stays inert in the inline card", async () => {
     const root = newRoot();
     const calls: CallbackCall[] = [];
     renderInlineCard(root, maliciousDetail(payload), recordingCallbacks(calls));
 
-    expectInert(root);
+    await openDiffs(root);
+    expectInert(root, []);
     expectSafeFiles(root, calls);
   });
 
-  it("stays inert in the side pane", () => {
+  it("stays inert in the side pane", async () => {
     const root = newRoot();
     const calls: CallbackCall[] = [];
     const sessions = [summary("ses_1", "running", { title: `title:${payload}` })];
@@ -998,7 +1732,6 @@ describe.each(PAYLOADS)("rendering the payload %s", (payload) => {
       {
         scoped: true,
         groups: { active: sessions, completed: [] },
-        sort: "activity",
         completedOpen: null,
         unseen: new Set(),
       },
@@ -1006,7 +1739,8 @@ describe.each(PAYLOADS)("rendering the payload %s", (payload) => {
       recordingCallbacks(calls),
     );
 
-    expectInert(root);
+    await openDiffs(root);
+    expectInert(root, ["OpenCode", "Sealambda"]);
     expectSafeFiles(root, calls);
   });
 });
@@ -1189,18 +1923,38 @@ describe("app controller", () => {
     await followTurn(host);
     host.become({ state: "needs_input" });
     await advance(MAX_WAIT_MS);
-    expect(live.status.textContent).toBe("Audit the parser: Needs input");
+    expect(live.alert.textContent).toBe("Audit the parser: Needs input");
 
-    live.status.textContent = "";
+    live.alert.textContent = "";
     await advance(MAX_WAIT_MS * 3);
+    expect(live.alert.textContent).toBe("");
     expect(live.status.textContent).toBe("");
+  });
+
+  it("shows the prompt at once, and once the server sends it back", async () => {
+    const host = liveTurn();
+    openedBy(host, "start");
+    start(host);
+    const shown = () => [...root.querySelectorAll("[data-prompt]")].map((node) => node.textContent);
+
+    host.emit("toolinput", { arguments: { prompt: "## Audit the `parser`" } });
+    expect(root.querySelector("h1")?.textContent).toBe("Audit the parser");
+    expect(shown()).toEqual(["You## Audit the `parser`"]);
+
+    host.emit("toolresult", ok({ sessionID: "ses_1", messageID: "msg_1" }));
+    await advance(0);
+    expect(shown()).toEqual(["You## Audit the `parser`"]);
+
+    host.become({ parts: [{ type: "user", id: "msg_1", text: "Audit the parser, please" }] });
+    await advance(MAX_WAIT_MS);
+    expect(shown()).toEqual(["YouAudit the parser, please"]);
   });
 
   it("ticks the elapsed time only while following", async () => {
     vi.setSystemTime(1_000);
     const host = liveTurn();
     await followTurn(host);
-    const elapsed = () => root.querySelector('[title="Elapsed"]')?.lastChild?.textContent;
+    const elapsed = () => root.querySelector("[data-elapsed]")?.textContent;
 
     await advance(3_000);
     expect(elapsed()).toBe("3s");
@@ -1364,18 +2118,203 @@ describe("app controller", () => {
     expect(host.reads[before]?.input.messageID).toBe("msg_1");
   });
 
-  it("asks the host to open the brand links", async () => {
-    const host = liveTurn();
-    await followTurn(host);
-    const subtitle = [...root.querySelectorAll("p")].find((p) => p.textContent === "by Sealambda");
+  it("asks the host to open the brand links of the pane", async () => {
+    const host = fakeHost((_input, signal) => never(signal));
+    start(host);
+    host.emit("toolresult", ok(list([], false)));
 
     root.querySelector<HTMLElement>('a[aria-label="OpenCode"]')?.click();
     root.querySelector<HTMLElement>('a[aria-label="Sealambda"]')?.click();
-    subtitle?.querySelector("a")?.click();
     await advance(0);
 
-    expect(host.links).toEqual([OPENCODE_URL, SEALAMBDA_URL, SEALAMBDA_URL]);
-    expect(root.textContent).toContain("OpenSubagents");
+    expect(host.links).toEqual([OPENCODE_URL, SEALAMBDA_URL]);
+    expect(root.querySelector("h1")?.textContent).toBe("OpenSubagents");
+  });
+
+  describe("a queued follow-up behind the running turn", () => {
+    const followUp: TurnPart = { type: "user", id: "msg_2", text: "and then", queued: true };
+    const WAITING_NOTE =
+      "A queued follow-up is waiting. Withdraw it first, then stop the running turn.";
+
+    /** A running turn with a follow-up that `cancel` removes once `finish` lets it answer. */
+    function followedTurn(outcome: CancelOutcome = "interrupted") {
+      let parts: TurnPart[] = [followUp];
+      let finish: (error?: Error) => void = () => {};
+      const cancels: Record<string, unknown>[] = [];
+      const host = fakeHost(
+        (input) => snapshot(turn({ parts, version: String(parts.length) }), input),
+        outcome,
+      );
+      const call = host.app.callServerTool;
+      vi.spyOn(host.app, "callServerTool").mockImplementation(async (params, options) => {
+        if (params.name !== "cancel") return call(params, options);
+        cancels.push({ ...params.arguments });
+        await new Promise<void>((resolve, reject) => {
+          finish = (error) => (error ? reject(error) : resolve());
+        });
+        if (outcome === "interrupted") parts = [];
+        return call(params, options);
+      });
+      return { ...host, cancels, finish: (error?: Error) => finish(error) };
+    }
+
+    it("withdraws it by its own ID, once however often it is pressed", async () => {
+      const host = followedTurn();
+      await followTurn(host);
+
+      button(root, "Withdraw").click();
+      button(root, "Withdraw").click();
+      await advance(0);
+      expect(button(root, "Withdraw").getAttribute("aria-disabled")).toBe("true");
+      button(root, "Withdraw").focus();
+      host.finish();
+      await advance(0);
+
+      expect(host.cancels).toEqual([{ sessionID: "ses_1", messageID: "msg_2" }]);
+      expect(live.status.textContent).toBe("Withdrew queued follow-up");
+      expect(buttons(root, "Withdraw")).toHaveLength(0);
+      expect(root.textContent).not.toContain("and then");
+      expect(button(root, "Stop").getAttribute("aria-disabled")).toBe("false");
+      expect(document.activeElement).toBe(root.querySelector("h1"));
+    });
+
+    it("keeps it, and says why, when the withdrawal fails", async () => {
+      const host = followedTurn();
+      await followTurn(host);
+
+      button(root, "Withdraw").click();
+      await advance(0);
+      host.finish(new Error("reply lost"));
+      await advance(0);
+
+      expect(root.textContent).toContain("Withdraw failed: reply lost");
+      expect(button(root, "Withdraw").getAttribute("aria-disabled")).toBe("false");
+    });
+
+    it("does not claim to have withdrawn one that had already run", async () => {
+      const host = followedTurn("already_completed");
+      await followTurn(host);
+
+      button(root, "Withdraw").click();
+      await advance(0);
+      host.finish();
+      await advance(0);
+
+      expect(root.textContent).toContain("so nothing was withdrawn");
+      expect(live.status.textContent).not.toContain("Withdrew");
+    });
+
+    it("says to withdraw it first when it makes Stop stale", async () => {
+      const host = fakeHost((input) => snapshot(turn({ parts: [followUp] }), input), "stale_turn");
+      await followTurn(host);
+
+      button(root, "Stop").click();
+      await advance(0);
+
+      expect(root.textContent).toContain(WAITING_NOTE);
+      expect(root.textContent).not.toContain("replaced by a newer one");
+    });
+
+    it("withdraws the queued turn on screen the way Stop does", async () => {
+      let cancelled = false;
+      const host = fakeHost((input) =>
+        cancelled
+          ? failure("UnknownTurnError: Session ses_1 has no turn msg_2.")
+          : snapshot(turn({ messageID: "msg_2", queued: true, parts: [followUp] }), input),
+      );
+      openedBy(host, "start");
+      start(host);
+      host.emit("toolinput", { arguments: { sessionID: "ses_1", messageID: "msg_2" } });
+      await advance(0);
+
+      cancelled = true;
+      button(root, "Withdraw").click();
+      await advance(0);
+
+      expect(root.textContent).toContain("Stopped");
+      expect(live.status.textContent).toBe("Queued turn cancelled");
+      expect(buttons(root, /Withdraw|Stop/)).toHaveLength(0);
+    });
+  });
+
+  describe("a tool row the reader is on while calls finish", () => {
+    const read = (id: string) => toolPart({ id });
+
+    async function reading() {
+      const host = liveTurn();
+      host.become({ parts: [read("a"), read("b")] });
+      await followTurn(host);
+      return async (...ids: string[]) => {
+        host.become({ parts: ids.map(read) });
+        await advance(MAX_WAIT_MS);
+      };
+    }
+
+    const summaryOf = (id: string) =>
+      root.querySelector<HTMLElement>(`[data-focus="tool:${id}"]`) as HTMLElement;
+    const rowOf = (id: string) => summaryOf(id).closest("details") as HTMLDetailsElement;
+    const group = () => root.querySelector<HTMLDetailsElement>("[data-tool-group]");
+
+    it("stays open and focused when it joins a group", async () => {
+      const publish = await reading();
+      summaryOf("b").click();
+      await advance(0);
+      summaryOf("b").focus();
+
+      await publish("a", "b", "c");
+      expect(group()?.open).toBe(true);
+      expect(rowOf("b").open).toBe(true);
+      expect(rowOf("a").open).toBe(false);
+      expect(document.activeElement).toBe(summaryOf("b"));
+
+      await publish("a", "b", "c", "d");
+      expect(group()?.open).toBe(true);
+      expect(rowOf("b").open).toBe(true);
+    });
+
+    it("stays in sight when it joins a group after the focus has left it", async () => {
+      const publish = await reading();
+      summaryOf("b").click();
+      await advance(0);
+      (document.activeElement as HTMLElement | null)?.blur();
+
+      await publish("a", "b", "c");
+
+      expect(group()?.open).toBe(true);
+      expect(rowOf("b").open).toBe(true);
+    });
+
+    it("opens the group around a focused row that was closed", async () => {
+      const publish = await reading();
+      summaryOf("a").focus();
+
+      await publish("a", "b", "c");
+
+      expect(group()?.open).toBe(true);
+      expect(rowOf("a").open).toBe(false);
+      expect(document.activeElement).toBe(summaryOf("a"));
+    });
+
+    it("leaves a group folded that the reader neither opened nor was in", async () => {
+      const publish = await reading();
+
+      await publish("a", "b", "c");
+
+      expect(group()?.open).toBe(false);
+    });
+
+    it("keeps a group closed that the reader closed", async () => {
+      const publish = await reading();
+      summaryOf("b").click();
+      await advance(0);
+      await publish("a", "b", "c");
+
+      group()?.querySelector("summary")?.click();
+      await advance(0);
+      await publish("a", "b", "c", "d");
+
+      expect(group()?.open).toBe(false);
+    });
   });
 
   it("never retries a permanent failure when the reader returns", async () => {
@@ -1893,7 +2832,7 @@ describe("app controller", () => {
 
     button(root, "Stop").click();
     await advance(0);
-    expect(live.status.textContent).toBe("Stop requested — waiting for OpenCode…");
+    expect(live.status.textContent).toBe("Stop requested. Waiting for OpenCode…");
     expect(button(root, "Stop").getAttribute("aria-disabled")).toBe("false");
 
     host.become({ state: "interrupted" });
@@ -2185,13 +3124,16 @@ describe("app controller", () => {
       host.emit("toolinput", { arguments: { sessionID: "ses_1", messageID: "msg_A" } });
       await advance(0);
 
-      const selected = () => host.reads.filter((read) => read.input.sessionID !== undefined);
-      expect(selected()[0]?.input).toMatchObject({ watch: true, messageID: "msg_A" });
       expect(title()).toBe("the asked turn");
       expect(buttons(root, "Stop")).toHaveLength(0);
 
+      // Reads made before the input arrived followed the pane's own first choice.
+      const before = host.reads.length;
       await advance(MAX_WAIT_MS * 3);
-      expect(selected().every((read) => read.input.messageID === "msg_A")).toBe(true);
+      expect(host.reads.length).toBeGreaterThan(before);
+      for (const { input } of host.reads.slice(before)) {
+        expect(input).toMatchObject({ watch: true, messageID: "msg_A" });
+      }
       expect(root.textContent).not.toContain("the latest turn");
     });
 
@@ -2408,7 +3350,7 @@ describe("app controller", () => {
     it.each([
       ["a tool load", "callServerTool", "Load full output"],
       ["a stop", "callServerTool", "Stop"],
-      ["opening a file", "request", "a.ts+1-0"],
+      ["opening a file", "request", "Open"],
     ] as const)("ignores %s that settles afterwards", async (_label, method, label) => {
       const detail = turn({
         workspaceUri: "file:///work/repo",
@@ -2505,141 +3447,38 @@ describe("app controller", () => {
       expect(scroll.mock.contexts).toEqual([shown]);
     });
 
-    it.each([
-      ["another workspace", "file:///work/repo", false],
-      ["no workspace", undefined, false],
-      ["the same workspace", "file:///work", true],
-    ])("links the files of a host copy read for %s only if it still holds", async (...row) => {
-      const [, workspaceUri, linked] = row;
+    it("never shows the patches of a loaded copy, however it arrived", async () => {
       const patch = {
         file: "file.ts",
         status: "modified",
         additions: 1,
         deletions: 0,
-        patch: "+x",
-        fileUri: "file:///work/repo/file.ts",
+        patch: "@@ -0,0 +1 @@\n+patched",
+        fileUri: "file:///work/file.ts",
       };
       const copy = ok({
         mode: "tool",
         sessionID: "ses_1",
         messageID: "msg_1",
-        ...(workspaceUri === undefined ? {} : { workspaceUri }),
-        tool: tool({ patches: [patch] }),
+        workspaceUri: "file:///work",
+        tool: tool({ output: "done", patches: [patch] }),
       });
       const current = turn({ workspaceUri: "file:///work", parts: [toolPart({ clipped: true })] });
+      const host = fakeHost((input) => (input.toolID ? copy : snapshot(current, input)));
+      openedBy(host, "start");
+      await followTurn(host);
 
-      // The copy may arrive after the detail that shows the move, or before any detail.
-      for (const order of ["after the detail", "before the detail"]) {
-        const host = fakeHost((input) => snapshot(current, input));
-        openedBy(host, "start");
-        const request = vi.spyOn(host.app, "request");
-        if (order === "after the detail") await followTurn(host);
-        else {
-          start(host);
-          host.emit("toolinput", { arguments: { sessionID: "ses_1", toolID: "tool_1" } });
-        }
-        host.emit("toolresult", copy);
-        await advance(MAX_WAIT_MS);
-
-        expect(root.textContent, order).toContain("file.ts");
-        const chips = buttons(root, /file\.ts/);
-        expect(chips, order).toHaveLength(linked ? 1 : 0);
-        chips[0]?.click();
+      for (const arrive of [
+        () => button(root, "Load full output").click(),
+        () => host.emit("toolresult", copy),
+      ]) {
+        arrive();
         await advance(0);
-        expect(
-          request.mock.calls.map(([call]) => call.method),
-          order,
-        ).toEqual(linked ? ["com.google.antigravity/toggle-aux-pane"] : []);
-        controller?.dispose();
+        expect(root.querySelector('[data-section="output"] pre')?.textContent).toBe("done");
+        expect(root.textContent).not.toContain("file.ts");
+        expect(root.textContent).not.toContain("patched");
+        expect(buttons(root, "Open")).toHaveLength(0);
       }
-    });
-
-    it.each([
-      ["another workspace", "file:///work/repo", false],
-      ["no workspace", undefined, false],
-      ["the same workspace", "file:///work", true],
-    ])("links the files of an output loaded for %s only if it matches", async (...row) => {
-      const [, workspaceUri, linked] = row;
-      const patch = {
-        file: "file.ts",
-        status: "modified",
-        additions: 1,
-        deletions: 0,
-        patch: "+x",
-        fileUri: "file:///work/repo/file.ts",
-      };
-      const current = turn({ workspaceUri: "file:///work", parts: [toolPart({ clipped: true })] });
-      const host = fakeHost((input) =>
-        input.toolID
-          ? ok({
-              mode: "tool",
-              sessionID: "ses_1",
-              messageID: "msg_1",
-              ...(workspaceUri === undefined ? {} : { workspaceUri }),
-              tool: tool({ patches: [patch] }),
-            })
-          : snapshot(current, input),
-      );
-      openedBy(host, "start");
-      const request = vi.spyOn(host.app, "request");
-      await followTurn(host);
-
-      button(root, "Load full output").click();
-      await advance(0);
-
-      expect(root.textContent).toContain("file.ts");
-      const chips = buttons(root, /file\.ts/);
-      expect(chips).toHaveLength(linked ? 1 : 0);
-      chips[0]?.click();
-      await advance(0);
-      expect(request.mock.calls.map(([call]) => call.method)).toEqual(
-        linked ? ["com.google.antigravity/toggle-aux-pane"] : [],
-      );
-    });
-
-    it.each([
-      ["no workspace", {}],
-      ["a parent workspace", { workspaceUri: "file:///work" }],
-    ])("drops the file links of a load that outlived its workspace: %s", async (_label, moved) => {
-      let release: (result: ToolResult) => void = () => {};
-      const parts = [toolPart({ clipped: true })];
-      let current = turn({ workspaceUri: "file:///work/repo", parts });
-      const host = fakeHost((input) =>
-        input.toolID ? new Promise((resolve) => (release = resolve)) : snapshot(current, input),
-      );
-      openedBy(host, "start");
-      const request = vi.spyOn(host.app, "request");
-      await followTurn(host);
-      button(root, "Load full output").click();
-      await advance(0);
-
-      current = turn({ state: "succeeded", version: "v2", parts, ...moved });
-      await advance(MAX_WAIT_MS);
-      expect(root.textContent).toContain("Done");
-      const patch = {
-        file: "old.ts",
-        status: "modified",
-        additions: 1,
-        deletions: 0,
-        patch: "+x",
-        fileUri: "file:///work/repo/old.ts",
-      };
-      release(
-        ok({
-          mode: "tool",
-          sessionID: "ses_1",
-          messageID: "msg_1",
-          tool: tool({ patches: [patch] }),
-        }),
-      );
-      await advance(0);
-
-      const chips = [...root.querySelectorAll("span.border-dashed")];
-      expect(chips.map((chip) => chip.textContent)).toEqual([
-        "old.ts+1-0 (cannot be opened from here)",
-      ]);
-      expect(buttons(root, /old\.ts/)).toHaveLength(0);
-      expect(request).not.toHaveBeenCalled();
     });
 
     it("shows the tool call the host loaded for the turn on screen", async () => {
@@ -2841,14 +3680,18 @@ describe("app controller", () => {
         await followTurn(host);
         button(root, "Load full output").focus();
         button(root, "Load full output").click();
-        const usage = [...root.querySelectorAll("summary")].find((s) => s.textContent === "Usage");
+        const usage = [...root.querySelectorAll("summary")].find(
+          (s) => s.textContent === "Usage & session›",
+        );
         if (away) usage?.focus();
 
         answer(ok({ mode: "tool", sessionID: "ses_1", messageID: "msg_1", tool: tool() }));
         await advance(0);
 
         expect(live.status.textContent).toBe(away ? "Full output loaded." : "");
-        expect(document.activeElement?.textContent).toBe(away ? "Usage" : "Full output loaded.");
+        expect(document.activeElement?.textContent).toBe(
+          away ? "Usage & session›" : "Full output loaded.",
+        );
       },
     );
 
@@ -2864,7 +3707,7 @@ describe("app controller", () => {
       host.emit("toolresult", hostCopy({ output: "the wh…", clipped: true }));
       await advance(0);
 
-      const output = root.querySelector('[aria-label="Tool output"]');
+      const output = root.querySelector('[data-section="output"] pre');
       expect(output?.textContent).toBe("the whole output");
       expect(root.textContent).not.toContain("clipped");
       expect(buttons(root, "Load full output")).toHaveLength(0);
@@ -2881,7 +3724,7 @@ describe("app controller", () => {
       );
       await advance(0);
 
-      const output = () => root.querySelector('[aria-label="Tool output"]')?.textContent;
+      const output = () => root.querySelector('[data-section="output"] pre')?.textContent;
       expect(output()).toBe("start and more…");
       expect(root.textContent).not.toContain("Output clipped");
       expect(root.textContent).not.toContain("clipped to response size limit");
@@ -2910,7 +3753,7 @@ describe("app controller", () => {
       host.emit("toolresult", hostCopy({ output: "start and more…", clipped: true }));
       await advance(0);
 
-      const output = root.querySelector('[aria-label="Tool output"]');
+      const output = root.querySelector('[data-section="output"] pre');
       expect(output?.textContent).toBe("start and the end");
       expect(root.textContent).toContain("Full output loaded.");
       expect(buttons(root, "Load full output")).toHaveLength(0);
@@ -2926,7 +3769,7 @@ describe("app controller", () => {
         }),
       );
       await followTurn(host);
-      const row = root.querySelector('[role="region"] details');
+      const row = root.querySelector('[aria-label="Transcript"] details');
 
       const load = button(root, "Load full output");
       load.focus();
@@ -2938,7 +3781,7 @@ describe("app controller", () => {
         messageID: "msg_1",
         toolID: "tool_1",
       });
-      expect(root.querySelector('[role="region"] details')).toBe(row);
+      expect(root.querySelector('[aria-label="Transcript"] details')).toBe(row);
       expect(row?.textContent).toContain("start and the end");
       expect(buttons(root, "Load full output")).toHaveLength(0);
       expect(document.activeElement?.textContent).toBe("Full output loaded.");
@@ -3023,7 +3866,7 @@ describe("app controller", () => {
           const row = section?.querySelector("details");
           expect(row?.open).toBe(true);
           expect(row?.querySelector("summary")?.textContent).toContain("bash");
-          expect(row?.querySelector('[aria-label="Tool output"]')?.textContent).toBe(
+          expect(row?.querySelector('[data-section="output"] pre')?.textContent).toBe(
             "the first output",
           );
         };
@@ -3107,7 +3950,7 @@ describe("app controller", () => {
         const host = await unlisted(
           () => new Promise<ToolResult>((resolve) => (settle = resolve)) as never,
         );
-        const output = () => loaded()?.querySelector('[aria-label="Tool output"]')?.textContent;
+        const output = () => loaded()?.querySelector('[data-section="output"] pre')?.textContent;
         const summaryNode = loaded()?.querySelector("summary");
         summaryNode?.focus();
 
@@ -3347,12 +4190,19 @@ describe("app controller", () => {
     });
   });
 
-  it("swaps both logos with the theme in the placeholder, card and side pane", async () => {
+  it("shows one lockup, in the pane only, and swaps both logos with the theme", async () => {
     const detail = turn({ state: "succeeded" });
     const host = fakeHost((input) => (input.watch ? never(undefined) : snapshot(detail, input)));
     const view = start(host);
 
-    // Each view starts from the dark default, and carries exactly one lockup.
+    // Neither the placeholder nor the inline card carries it.
+    expect(lockups(root)).toEqual([]);
+    host.emit("toolresult", ok({ sessionID: "ses_1", messageID: "msg_1" }));
+    await advance(0);
+    expect(root.querySelector("h1")?.textContent).toBe("Audit the parser");
+    expect(root.querySelector("img")).toBeNull();
+
+    // The view starts from the dark default, and carries exactly one lockup.
     const expectSwap = () => {
       expect(lockups(root)).toEqual([DARK_LOCKUP]);
       view.setTheme("light");
@@ -3361,14 +4211,22 @@ describe("app controller", () => {
       expect(lockups(root)).toEqual([DARK_LOCKUP]);
     };
 
-    expectSwap();
-    host.emit("toolresult", ok(detail));
+    host.emit("toolresult", ok(list([], false)));
     await advance(0);
     expectSwap();
     host.emit("toolresult", ok(list([summary("ses_1", "succeeded")])));
     await advance(0);
-    root.querySelector<HTMLElement>('[data-focus="session:ses_1"]')?.click();
     expectSwap();
+
+    // Clear space, mark sizes and the gap around the ×, as https://opencode.ai/brand sets them.
+    const lockupBox = root.querySelector('img[alt="OpenCode"]')?.closest("div");
+    expect(lockupBox?.classList).toContain("p-[8px]");
+    expect(lockupBox?.querySelector("span")?.classList).toContain("mx-[12px]");
+    expect(root.querySelector('img[alt="OpenCode"]')?.className).toContain("h-[20px] w-[16px]");
+    expect(root.querySelector('img[alt="Sealambda"]')?.className).toContain("h-[20px]");
+    // No words beside the OpenCode logo.
+    expect(lockupBox?.textContent).toBe("×");
+    expect(lockupBox?.closest("footer")).not.toBeNull();
   });
 
   const list = (sessions: SessionSummary[], scoped = true): StatusListOutput => ({
@@ -3462,6 +4320,206 @@ describe("app controller", () => {
       await advance(MAX_WAIT_MS);
     }
 
+    const view = (name: "list" | "detail") => root.querySelector(`[data-view="${name}"]`);
+    /** Which of the two a pane too narrow for both shows. */
+    const shown = () =>
+      (["list", "detail"] as const).filter(
+        (name) => !view(name)?.classList.contains("@max-split:hidden"),
+      );
+    const title = () => root.querySelector("h2[id]")?.textContent;
+
+    it("opens the newest unfinished session, keeping a narrow pane on the list", async () => {
+      pane([
+        summary("ses_done", "succeeded", { activityAt: 9_000 }),
+        summary("ses_run", "running"),
+      ]);
+      await advance(0);
+
+      expect(title()).toBe("title of ses_run");
+      expect(row("ses_run")?.getAttribute("aria-current")).toBe("true");
+      expect(shown()).toEqual(["list"]);
+    });
+
+    it("drills into a session and back, returning the focus to its row", async () => {
+      pane([summary("ses_1", "running"), summary("ses_2", "succeeded")]);
+      await advance(0);
+      completed()?.querySelector("summary")?.click();
+
+      await select("ses_2");
+      expect(shown()).toEqual(["detail"]);
+      expect(title()).toBe("title of ses_2");
+
+      button(root, "‹ Sessions").click();
+
+      expect(shown()).toEqual(["list"]);
+      expect(completed()?.open).toBe(true);
+      expect(document.activeElement).toBe(row("ses_2"));
+    });
+
+    it("holds an earlier turn chosen from the outline, and returns to the latest", async () => {
+      const turns = [
+        { messageID: "msg_0", preview: "first ask", startedAt: 500, state: "succeeded" as const },
+        { messageID: "msg_1", preview: "second ask", startedAt: 1_000, state: "running" as const },
+      ];
+      const host = pane([summary("ses_1", "running")]);
+      host.answerDetail("ses_1", { turns });
+      await select("ses_1");
+      const outline = () => root.querySelector<HTMLElement>('[data-focus="turns"]');
+      expect(outline()?.textContent).toBe("Earlier turns (1)");
+      outline()?.click();
+      const entry = root.querySelector<HTMLButtonElement>('[data-focus="turn:msg_0"]');
+      expect(entry?.textContent).toBe("Turn 1, first ask, ✓Done");
+
+      host.answerDetail("ses_1", { turns, messageID: "msg_0", state: "succeeded" });
+      entry?.click();
+      await advance(0);
+
+      expect(host.reads.at(-1)?.input).toMatchObject({ sessionID: "ses_1", messageID: "msg_0" });
+      expect(button(root, "Back to latest turn")).toBeDefined();
+
+      host.answerDetail("ses_1", { turns });
+      button(root, "Back to latest turn").click();
+      await advance(0);
+
+      expect(host.reads.at(-1)?.input.sessionID).toBe("ses_1");
+      expect(host.reads.at(-1)?.input.messageID).toBeUndefined();
+      expect(buttons(root, "Back to latest turn")).toHaveLength(0);
+    });
+
+    const outlineTurn = (messageID: string, startedAt: number, state: RunState = "succeeded") => ({
+      messageID,
+      preview: `ask ${messageID}`,
+      startedAt,
+      state,
+    });
+    const listedTurns = () =>
+      [...root.querySelectorAll<HTMLElement>('[data-focus^="turn:"]')].map(
+        (node) => node.textContent,
+      );
+
+    it("lists turns as delivered, and reaches the one before a queued prompt", async () => {
+      // The queued prompt was sent before the turn delivered ahead of it.
+      const turns = [
+        outlineTurn("msg_0", 900),
+        outlineTurn("msg_1", 2_000, "failed"),
+        outlineTurn("msg_2", 1_000, "running"),
+      ];
+      const host = pane([summary("ses_1", "running")]);
+      host.answerDetail("ses_1", { turns, messageID: "msg_2", queued: true });
+      await select("ses_1");
+
+      expect(root.querySelector('[data-focus="turns"]')?.textContent).toBe("Earlier turns (2)");
+      expect(listedTurns()).toEqual(["Turn 1, ask msg_0, ✓Done", "Turn 2, ask msg_1, ✕Failed"]);
+      expect(buttons(root, "Back to latest turn")).toHaveLength(0);
+    });
+
+    it("offers the way back from a pinned turn when the outline was trimmed away", async () => {
+      const host = pane([summary("ses_1", "running")]);
+      host.answerDetail("ses_1", { turns: [], messageID: "msg_0" });
+      host.emit("toolinput", { arguments: { sessionID: "ses_1", messageID: "msg_0" } });
+      await advance(0);
+
+      const back = button(root, "Back to latest turn");
+      expect(back.classList.contains("border")).toBe(false);
+      expect(root.querySelector('[data-focus="turns"]')).toBeNull();
+    });
+
+    it("keeps a row's fields apart for a screen reader", async () => {
+      pane([summary("ses_1", "failed", { model: "p/m", error: "quota", activityAt: Date.now() })]);
+      await advance(0);
+
+      expect(row("ses_1")?.textContent).toBe(
+        "✕title of ses_1, this minute, Failed, m, repo, quota",
+      );
+    });
+
+    it("leaves a focused row that drilling in hides for the Back button", async () => {
+      // What a narrow pane hides, which the test DOM lays out no styles to tell.
+      vi.spyOn(HTMLElement.prototype, "checkVisibility").mockImplementation(function (
+        this: HTMLElement,
+      ) {
+        return this.closest(".\\@max-split\\:hidden") === null;
+      });
+      const host = pane([summary("ses_1", "running"), summary("ses_2", "running")]);
+      await advance(0);
+      row("ses_2")?.focus();
+
+      host.emit("toolinput", { arguments: { sessionID: "ses_2" } });
+      await advance(0);
+
+      expect(document.activeElement).toBe(root.querySelector('[data-focus="back"]'));
+    });
+
+    it("closes an overflow menu once used or left", async () => {
+      pane([summary("ses_1", "running")]);
+      await select("ses_1");
+      const menu = () =>
+        root.querySelector('[data-focus="menu:turn"]')?.closest("details") as HTMLDetailsElement;
+
+      menu().open = true;
+      button(menu(), "Pause updates").focus();
+      button(menu(), "Pause updates").click();
+
+      expect(menu().open).toBe(false);
+      expect(document.activeElement).toBe(menu().querySelector("summary"));
+
+      menu().open = true;
+      button(menu(), "Resume updates").focus();
+      expect(menu().open).toBe(true);
+      button(root, "Stop").focus();
+
+      expect(menu().open).toBe(false);
+    });
+
+    it("has one menu for a shown turn, and one on the Back bar without", async () => {
+      pane([summary("ses_1", "running")]);
+      const barMenu = () => root.querySelector('[data-focus="menu:bar"]');
+      expect(barMenu()).not.toBeNull();
+
+      await select("ses_1");
+
+      expect(barMenu()).toBeNull();
+      expect(root.querySelector('[data-focus="menu:turn"]')).not.toBeNull();
+    });
+
+    it("interrupts once per retry episode, not once per attempt", async () => {
+      const retry = { attempt: 1, at: Date.now() + 5_000, message: "rate limited", type: "api" };
+      const host = pane([summary("ses_1", "running")]);
+      await select("ses_1");
+      const become = async (state: SessionSummary["state"], attempt = 1) => {
+        host.answerDetail("ses_1", state === "retrying" ? { retry: { ...retry, attempt } } : {});
+        await publish(host, [summary("ses_1", state, { activityAt: Date.now() })]);
+      };
+      const said: string[] = [];
+      new MutationObserver(() => {
+        if (live.alert.textContent) said.push(live.alert.textContent);
+      }).observe(live.alert, { childList: true });
+
+      await become("retrying");
+      await become("running");
+      await become("retrying", 2);
+      await advance(MAX_WAIT_MS * 2);
+
+      expect(said).toEqual(["title of ses_1: Retrying"]);
+
+      await become("succeeded");
+      await become("retrying", 3);
+
+      expect(said).toHaveLength(2);
+    });
+
+    it("shows why a session is retrying or failed in its row", async () => {
+      pane([
+        summary("ses_1", "retrying", { error: "rate limited" }),
+        summary("ses_2", "running", { error: "stale" }),
+      ]);
+      await advance(0);
+
+      expect(row("ses_1")?.textContent).toContain("rate limited");
+      expect(row("ses_1")?.className).toContain("border-l-fg-warning");
+      expect(row("ses_2")?.textContent).not.toContain("stale");
+    });
+
     it.each(["running", "succeeded"] as const)(
       "says once that a pinned turn finished, while its session reads %s",
       async (session) => {
@@ -3546,8 +4604,9 @@ describe("app controller", () => {
       const host = pane([summary("ses_1", "running")]);
       host.answerDetail("ses_1", { parts: [textPart("body")] });
       await select("ses_1");
-      button(root, "Copy raw").click();
+      button(root, "Copy").click();
 
+      host.publish([]);
       host.emit("toolresult", ok({ ...list([]), conversationID: "conv_2" }));
       await advance(0);
       deny();
@@ -3755,10 +4814,11 @@ describe("app controller", () => {
       host.answerDetail("ses_1", { diffs, omittedDiffCount: 2 });
       await select("ses_1");
       const patch = () =>
-        root.querySelector<HTMLDetailsElement>('[aria-label="Modified files"] details');
+        root.querySelector<HTMLButtonElement>('[aria-label="Modified files"] [aria-expanded]');
       const opened = patch();
       if (!opened) throw new Error("No patch");
-      opened.open = true;
+      opened.click();
+      await advance(0);
 
       for (const title of ["first failure", "second failure"]) {
         host.answerDetail("ses_1", { title, diffs: [], diffFailed: true });
@@ -3766,7 +4826,7 @@ describe("app controller", () => {
 
         expect(root.querySelector("h2[id]")?.textContent).toBe(title);
         expect(patch()).toBe(opened);
-        expect(opened.open).toBe(true);
+        expect(opened.getAttribute("aria-expanded")).toBe("true");
         expect(root.textContent).toContain("a.ts");
         expect(root.textContent).toContain("Changed files not shown: 2");
         expect(root.textContent).toContain("Diff summary may be out of date (latest read failed).");
@@ -3991,21 +5051,21 @@ describe("app controller", () => {
     });
 
     it("follows an unreadable session again once the host supplies its detail", async () => {
-      const host = pane([summary("ses_1", "running")]);
+      const host = pane([summary("ses_1", "running"), summary("ses_2", "running")]);
       await advance(0);
       host.failWhen((input) => (input.sessionID ? "UpstreamProtocolError: bad payload" : null));
-      await select("ses_1");
+      await select("ses_2");
       expect(root.textContent).toContain("Could not read status");
 
       host.failWhen(undefined);
-      host.emit("toolresult", ok(turn()));
+      host.emit("toolresult", ok(turn({ sessionID: "ses_2" })));
       await advance(0);
-      host.answerDetail("ses_1", { title: "read again" });
+      host.answerDetail("ses_2", { title: "read again" });
       await advance(MAX_WAIT_MS);
 
       expect(root.textContent).not.toContain("Could not read status");
       expect(live.alert.textContent).toBe("");
-      expect(host.reads.at(-1)?.input.sessionID).toBe("ses_1");
+      expect(host.reads.at(-1)?.input.sessionID).toBe("ses_2");
       expect(root.querySelector("h2[id]")?.textContent).toBe("read again");
     });
 
@@ -4219,6 +5279,7 @@ describe("app controller", () => {
       expect(activeIDs()).toEqual(["ses_run", "ses_wait"]);
       expect(completedIDs()).toEqual(["ses_done", "ses_bad", "ses_stop"]);
       expect(completed()?.open).toBe(false);
+      expect(root.querySelector("summary :is(h1, h2, h3, h4)")).toBeNull();
       expect(completed()?.querySelector("summary")?.textContent).toBe("Completed (3)");
       for (const [id, label] of [
         ["ses_run", "Running"],
@@ -4228,12 +5289,13 @@ describe("app controller", () => {
         ["ses_wait", "Needs input"],
       ] as const) {
         expect(row(id)?.textContent).toContain(label);
-        expect(row(id)?.getAttribute("aria-current")).toBe("false");
+        // The first active session is opened unasked.
+        expect(row(id)?.getAttribute("aria-current")).toBe(String(id === "ses_run"));
       }
       expect(root.querySelector('nav[aria-label="Subagent sessions"] ul > li > button')).not.toBe(
         null,
       );
-      expect(root.querySelector('[role="listbox"], [aria-expanded]')).toBeNull();
+      expect(root.querySelector('nav [role="listbox"], nav [aria-expanded]')).toBeNull();
 
       completed()?.querySelector("summary")?.click();
       await advance(MAX_WAIT_MS);
@@ -4247,27 +5309,20 @@ describe("app controller", () => {
       expect(completed()?.open).toBe(true);
     });
 
-    it("sorts by recent activity or by creation", async () => {
+    it("lists sessions by latest activity, without a sort control", async () => {
       pane([
         summary("ses_a", "running", { createdAt: 1, activityAt: 9 }),
         summary("ses_b", "running", { createdAt: 9, activityAt: 1 }),
       ]);
       await advance(0);
+
       expect(activeIDs()).toEqual(["ses_a", "ses_b"]);
-      const kept = row("ses_a");
-      const select = root.querySelector("select");
-      if (!select) throw new Error("No sort selector");
-
-      select.value = "created";
-      select.dispatchEvent(new Event("change"));
-
-      expect(activeIDs()).toEqual(["ses_b", "ses_a"]);
-      expect(row("ses_a")).toBe(kept);
+      expect(root.querySelector("select")).toBeNull();
     });
 
     it("moves a finished session at once, marked new until opened", async () => {
       const host = pane([summary("ses_1", "running"), summary("ses_2", "running")]);
-      await advance(0);
+      await select("ses_2");
 
       await publish(host, [summary("ses_1", "succeeded"), summary("ses_2", "running")]);
 
@@ -4309,7 +5364,7 @@ describe("app controller", () => {
 
     it("holds a focused session in place until the focus leaves it", async () => {
       const host = pane([summary("ses_1", "running"), summary("ses_2", "running")]);
-      await advance(0);
+      await select("ses_2");
       row("ses_1")?.focus();
 
       await publish(host, [summary("ses_1", "succeeded"), summary("ses_2", "running")]);
@@ -4442,14 +5497,14 @@ describe("app controller", () => {
     });
 
     it("drops a tool call loaded before the detail showed it was another turn's", async () => {
-      const host = pane([summary("ses_1", "running")]);
+      const host = pane([summary("ses_1", "running"), summary("ses_2", "running")]);
       await advance(0);
-      row("ses_1")?.click();
+      row("ses_2")?.click();
       host.emit(
         "toolresult",
         ok({
           mode: "tool",
-          sessionID: "ses_1",
+          sessionID: "ses_2",
           messageID: "msg_0",
           tool: tool({ id: "tool_0", output: "an older turn's" }),
         }),
@@ -4457,7 +5512,7 @@ describe("app controller", () => {
       expect(root.textContent).toContain("Loading session…");
       await advance(MAX_WAIT_MS);
 
-      expect(root.querySelector("h2[id]")?.textContent).toBe("title of ses_1");
+      expect(root.querySelector("h2[id]")?.textContent).toBe("title of ses_2");
       expect(root.textContent).not.toContain("an older turn's");
     });
 
@@ -4605,10 +5660,11 @@ describe("app controller", () => {
       host.answerDetail("ses_1", { workspaceUri, diffs });
       await select("ses_1");
       const files = () => root.querySelector<HTMLElement>('[aria-label="Modified files"]');
-      const links = () => files()?.querySelectorAll("button, a") ?? [];
-      const patch = files()?.querySelector("details");
+      const links = () => buttons(root, "Open");
+      const patch = files()?.querySelector<HTMLButtonElement>("[aria-expanded]");
       if (!patch) throw new Error("No patch");
-      patch.open = true;
+      patch.click();
+      await advance(0);
 
       host.answerDetail("ses_1", { workspaceUri, diffs: [], diffFailed: true, title: "same" });
       await advance(MAX_WAIT_MS);
@@ -4620,9 +5676,9 @@ describe("app controller", () => {
 
       expect(root.querySelector("h2[id]")?.textContent).toBe("moved");
       expect(links()).toHaveLength(0);
-      expect(files()?.querySelector("details")).toBe(patch);
-      expect(patch.open).toBe(true);
-      expect(patch.textContent).toContain("+line");
+      expect(files()?.querySelector("[aria-expanded]")).toBe(patch);
+      expect(patch.getAttribute("aria-expanded")).toBe("true");
+      expect(files()?.textContent).toContain("+line");
     });
 
     it("drops the previous session's Stop button while the next one loads", async () => {
@@ -4660,7 +5716,7 @@ describe("app controller", () => {
 
     it.each([
       ["a stop", "callServerTool", "Stop"],
-      ["opening a file", "request", "a.ts+1-0"],
+      ["opening a file", "request", "Open"],
     ] as const)("drops the failure of %s once another session is selected", async (...row) => {
       const [, method, label] = row;
       let fail: (error: Error) => void = () => {};
@@ -4772,17 +5828,17 @@ describe("app controller", () => {
     );
 
     it("offers to load a selected turn too large to send without its diffs", async () => {
-      const host = pane([summary("ses_1", "running")]);
+      const host = pane([summary("ses_1", "running"), summary("ses_2", "running")]);
       await advance(0);
       host.failWhen((input) =>
         input.sessionID && input.includeDiff ? "ResultTooLarge: over budget" : null,
       );
-      await select("ses_1");
+      await select("ses_2");
 
       button(root, "Load without diffs").click();
       await advance(0);
 
-      expect(root.querySelector("h2[id]")?.textContent).toBe("title of ses_1");
+      expect(root.querySelector("h2[id]")?.textContent).toBe("title of ses_2");
       expect(buttons(root, "Load without diffs")).toHaveLength(0);
     });
 
@@ -4910,12 +5966,10 @@ describe("app controller", () => {
       await select("ses_1");
 
       expect(row("ses_1")?.className).toContain("border-l-ring-primary");
+      expect(row("ses_1")?.className).toContain("aria-[current=true]:ring-line-control");
       expect(row("ses_done")?.className).not.toContain("border-l-ring-primary");
-      expect([...root.querySelectorAll("nav h2")].map((h) => h.textContent)).toEqual([
-        "Active",
-        "Completed (1)",
-      ]);
-      expect(completed()?.querySelector("summary > h2")).not.toBeNull();
+      expect(root.querySelector("nav h2")?.textContent).toBe("Active");
+      expect(completed()?.querySelector("summary")?.textContent).toBe("Completed (1)");
     });
 
     it("ages the relative times of an idle list, and not while paused", async () => {
@@ -5086,6 +6140,12 @@ describe("view lifecycle", () => {
 
 describe("host theming", () => {
   it("applies theme, variables and fonts on connect and on every change", async () => {
+    // The pane carries the lockup, whose logos show the theme.
+    const { context } = themeHost;
+    themeHost.context = { ...context, toolInfo: { tool: { name: "status" } } } as typeof context;
+    onTestFinished(() => {
+      themeHost.context = context;
+    });
     const root = await boot();
 
     expect(themeHost.applyDocumentTheme).toHaveBeenLastCalledWith("light");

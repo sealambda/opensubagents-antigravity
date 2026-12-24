@@ -9,7 +9,6 @@ import {
   type StatusInput,
   type StatusOutput,
   StatusOutputSchema,
-  type ToolCallView,
 } from "../shared/schema.js";
 import { incarnationOf } from "./helpers.js";
 
@@ -135,13 +134,6 @@ export function turnKey(turn: {
 
 export function detailKey(detail: StatusDetailOutput): string {
   return turnKey({ ...detail, incarnation: incarnationOf(detail) });
-}
-
-/** A copy whose patches cannot be opened, for when no workspace vouches for their links. */
-export function withoutPatchLinks(tool: ToolCallView): ToolCallView {
-  return tool.patches
-    ? { ...tool, patches: tool.patches.map((patch) => ({ ...patch, fileUri: null })) }
-    : tool;
 }
 
 /** Waits `ms`, or less if `signal` aborts first. */
