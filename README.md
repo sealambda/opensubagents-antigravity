@@ -211,8 +211,12 @@ OpenCode acts on whole sessions, which leaves two races with other clients such 
 | Inline live card & side pane   | Yes                    | No (plain-text summaries) |
 | Live TUI drill-down & approval | OpenCode TUI or web UI | `opencode --session <id>` |
 
-In Desktop, the **OpenSubagents** side pane follows the conversation's sessions and the
-selected turn:
+In Desktop, inline chat cards (`start`) render as compact, host-framed previews that grow in the
+conversation flow without internal scroll traps. Each card pairs a tinted status header with a
+three-row live activity tail while running or a clamped answer once finished. Collapsed rows below
+expand full activity, changed files, and prompt and usage details inline.
+
+The **OpenSubagents** side pane (`status`) inspects full sessions and follows the conversation:
 
 - **Prompts and follow-ups** are visible in the trace, including follow-ups still in the queue.
 - **Quota and retry status** updates live, so a blocked turn does not look busy.
