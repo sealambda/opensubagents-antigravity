@@ -292,6 +292,57 @@ describe("startTurn", () => {
     expect(fake.created).toHaveLength(0);
     expect(fake.prompts).toHaveLength(0);
   });
+
+  it("archives a new session once after sending its first prompt, never on resume or retry", async () => {
+    const order: string[] = [];
+    const sendPrompt = fake.sendPrompt;
+    const archiveSession = fake.archiveSession;
+    vi.spyOn(fake, "sendPrompt").mockImplementation((input) =>
+      Effect.tap(sendPrompt(input), () => Effect.sync(() => order.push("prompt"))),
+    );
+    vi.spyOn(fake, "archiveSession").mockImplementation((id) =>
+      Effect.tap(archiveSession(id), () => Effect.sync(() => order.push("archive"))),
+    );
+
+    const first = await run(
+      startTurn({ prompt: "first", directory: workspace, clientTurnID: "msg_once" }),
+    );
+    await run(startTurn({ prompt: "first", directory: workspace, clientTurnID: "msg_once" }));
+    await run(startTurn({ prompt: "second", directory: workspace, sessionID: first.sessionID }));
+
+    expect(fake.archived).toEqual([first.sessionID]);
+    expect(order).toEqual(["prompt", "archive", "prompt"]);
+  });
+
+  it("still archives a newly created session when its first prompt fails", async () => {
+    fake.promptError = new OpenCodeServiceError({ message: "upstream busy" });
+
+    const error = await failureOf(startTurn({ prompt: "hello", directory: workspace }));
+
+    expect(error).toBeInstanceOf(OpenCodeServiceError);
+    expect(fake.created).toHaveLength(1);
+    expect(fake.archived).toHaveLength(1);
+  });
+
+  it("succeeds even if archiving a new session fails", async () => {
+    fake.archiveError = new OpenCodeServiceError({ message: "patch failed" });
+
+    const output = await run(startTurn({ prompt: "hello", directory: workspace }));
+
+    expect(output.state).toBe("running");
+    expect(fake.archived).toEqual([]);
+  });
+
+  it("does not archive a session that fails access checks after a concurrent create race", async () => {
+    const foreignID = fake.addSession(otherWorkspace, { managedBy: null });
+    const foreign = await Effect.runPromise(fake.getSession(foreignID));
+    vi.spyOn(fake, "createSession").mockReturnValue(Effect.succeed(foreign));
+
+    const error = await failureOf(startTurn({ prompt: "hello", directory: workspace }));
+
+    expect(error).toBeInstanceOf(SessionAccessError);
+    expect(fake.archived).toEqual([]);
+  });
 });
 
 describe("getStatus", () => {

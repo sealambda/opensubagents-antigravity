@@ -461,9 +461,84 @@ describe("server logging", () => {
     expect(drops.length).toBeGreaterThan(2);
     expect(drops).toEqual(["warn", ...drops.slice(1).map(() => "debug")]);
   });
+
+  it("warns with hashed sessionID and errorTag when archiving a new session fails", async () => {
+    fake.archiveError = new OpenCodeServiceError({ message: CANARY });
+    const server = await connect(fake, "debug");
+
+    const started = await server.call("start", { prompt: CANARY, directory: workspace });
+    await server.close();
+
+    const { sessionID } = started.structuredContent as { sessionID: string };
+    expect(loggedEvents("session.archive_failed")).toEqual([
+      {
+        ts: ANY.ts,
+        level: "warn",
+        event: "session.archive_failed",
+        sessionID: hashed("ses", sessionID),
+        errorTag: "OpenCodeServiceError",
+      },
+    ]);
+    expect(stderr.join("\n")).not.toContain(CANARY);
+  });
 });
 
 describe("gateway logging", () => {
+  it("warns once when session scanning hits the page cap and resets after a complete scan", async () => {
+    let total = 1_050;
+    const stub = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://stub");
+      response.writeHead(200, { "content-type": "application/json" });
+      if (url.pathname === "/api/info") {
+        response.end(JSON.stringify({ version: "2.6.6", pid: process.pid }));
+        return;
+      }
+      if (url.pathname === "/api/session/active") {
+        response.end(JSON.stringify({ data: {} }));
+        return;
+      }
+      const start = Number(url.searchParams.get("cursor") ?? 0);
+      const limit = Number(url.searchParams.get("limit") ?? 100);
+      const count = Math.max(0, Math.min(limit, total - start));
+      const data = Array.from({ length: count }, (_, index) => ({
+        id: `ses_${start + index}`,
+        projectID: "prj",
+        title: CANARY,
+        location: { directory: workspace },
+        metadata: {},
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: 1, updated: 2 },
+      }));
+      const next = start + count < total ? String(start + count) : undefined;
+      response.end(JSON.stringify({ data, cursor: next === undefined ? {} : { next } }));
+    });
+    await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
+    const registration = join(root, "service-trunc.json");
+    const url = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
+    await writeFile(registration, JSON.stringify({ url, pid: process.pid, version: "2.6.6" }));
+    const layer = openCodeGatewayLayer({
+      file: registration,
+      command: [process.execPath, "-e", "process.exit(1)"],
+    }).pipe(Layer.provideMerge(makeLoggingLayer("debug")));
+    const gateway = await Effect.runPromise(Effect.provide(OpenCodeGateway, layer));
+
+    await Effect.runPromise(gateway.listSessions(20, "conv_a"));
+    await Effect.runPromise(gateway.listSessions(20, "conv_a"));
+    total = 10;
+    await Effect.runPromise(gateway.listSessions(20, "conv_a"));
+    total = 1_050;
+    await Effect.runPromise(gateway.listSessions(20, "conv_a"));
+    stub.closeAllConnections();
+    stub.close();
+
+    expect(loggedEvents("session.scan_truncated").map((line) => line["level"])).toEqual([
+      "warn",
+      "debug",
+      "warn",
+    ]);
+    expect(stderr.join("\n")).not.toContain(CANARY);
+  });
   it("reports the first failed connection, the recovery and a missing directory", async () => {
     const stub = createServer((request, response) => {
       const info = request.url === "/api/info";

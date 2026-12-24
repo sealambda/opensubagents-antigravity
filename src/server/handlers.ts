@@ -50,6 +50,7 @@ import {
   UnknownTurnError,
   type UpstreamProtocolError,
 } from "./errors.js";
+import { logEvent } from "./logging.js";
 import {
   canonicalDirectory,
   DIFF_TIMEOUT_MS,
@@ -378,8 +379,26 @@ export const startTurn = Effect.fn("startTurn")(function* (
       ...(conversationID === undefined ? {} : { [ROOT_CONVERSATION_METADATA_KEY]: conversationID }),
     },
   });
+  const archiveBestEffort = gateway.archiveSession(session.id).pipe(
+    Effect.catch((error) =>
+      logEvent("Warn", "session.archive_failed", {
+        sessionID: session.id,
+        errorTag: error._tag,
+      }),
+    ),
+  );
   // A concurrent attempt may have created it first: `send` checks what it has by now.
-  const sent = yield* send(session.id);
+  // Archive once after the first send (never on resume) so subagents stay out of OpenCode's TUI.
+  const sent = yield* send(session.id).pipe(
+    Effect.tap(() => archiveBestEffort),
+    Effect.tapError((error) =>
+      error._tag === "SessionAccessError" ||
+      error._tag === "PromptMismatchError" ||
+      error._tag === "SessionNotFoundError"
+        ? Effect.void
+        : archiveBestEffort,
+    ),
+  );
   return yield* started(sent, sent.session.model ?? requested);
 });
 

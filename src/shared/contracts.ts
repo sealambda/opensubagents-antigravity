@@ -130,6 +130,10 @@ export interface OpenCodeGatewayApi {
     readonly permissions: readonly PermissionRule[];
     readonly metadata: Readonly<Record<string, string>>;
   }) => Effect.Effect<RawSession, OpenCodeServiceError | UpstreamProtocolError>;
+  /** Hides a session from OpenCode's TUI picker and `--continue` while keeping it readable. */
+  readonly archiveSession: (
+    sessionID: string,
+  ) => Effect.Effect<void, OpenCodeServiceError | SessionNotFoundError | UpstreamProtocolError>;
   readonly sendPrompt: (input: {
     readonly sessionID: string;
     readonly text: string;

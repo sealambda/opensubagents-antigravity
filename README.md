@@ -184,12 +184,12 @@ OpenCode acts on whole sessions, which leaves two races with other clients such 
 
 ## Antigravity Desktop vs. `agy` CLI
 
-| Capability                     | Antigravity Desktop    | `agy` CLI                 |
-| ------------------------------ | ---------------------- | ------------------------- |
-| Delegate, follow up, cancel    | Yes                    | Yes                       |
-| Background `wait` with wakeup  | Yes                    | Yes                       |
-| Inline live card & side pane   | Yes                    | No (plain-text summaries) |
-| Live TUI drill-down & approval | OpenCode TUI or web UI | `opencode --session <id>` |
+| Capability                     | Antigravity Desktop       | `agy` CLI                 |
+| ------------------------------ | ------------------------- | ------------------------- |
+| Delegate, follow up, cancel    | Yes                       | Yes                       |
+| Background `wait` with wakeup  | Yes                       | Yes                       |
+| Inline live card & side pane   | Yes                       | No (plain-text summaries) |
+| Live TUI drill-down & approval | `opencode --session <id>` | `opencode --session <id>` |
 
 In Desktop, the **OpenSubagents** side pane follows the conversation's sessions and the
 selected turn, with **Pause updates**, a chronological trace with inline patches, and **Raw** and
@@ -199,6 +199,18 @@ The agent calls `status({})` once after dispatching, which keeps the persistent 
 turns. A side pane you open yourself with `+` uses Antigravity's conversation metadata when the host
 sends it. Without it, the pane lists no sessions. If the host accepts messages from the pane,
 **Ask agent in chat** sends a message asking the agent for them.
+
+### Session housekeeping
+
+The plugin marks every new session archived in OpenCode after its first prompt. Archiving keeps
+subagents out of OpenCode's TUI picker and `--continue` while keeping them visible in the
+**OpenSubagents** side pane. Because OpenCode's inbox hides archived sessions, open a blocked
+session directly with `opencode --session <id>`.
+
+- **Unarchive a session:** `opencode api PATCH /api/session/<id> --data '{"archived":false}'`.
+  Follow-up turns never re-archive a session you restored.
+- **Reclaim disk space:** review finished sessions and delete them with
+  `opencode session delete <id>`. The plugin never deletes sessions automatically.
 
 ## Diagnostics
 

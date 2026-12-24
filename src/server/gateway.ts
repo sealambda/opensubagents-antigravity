@@ -445,13 +445,22 @@ async function fetchSessions(
   client: OpenCodeClient,
   conversationID: string,
   signal: AbortSignal,
-): Promise<{ readonly found: RawSession[]; readonly scanned: ReadonlySet<string> }> {
+): Promise<{
+  readonly found: RawSession[];
+  readonly scanned: ReadonlySet<string>;
+  readonly truncated: boolean;
+}> {
   const found: RawSession[] = [];
   const scanned = new Set<string>();
   let cursor: string | undefined;
+  let truncated = false;
   for (let pages = 0; pages < SESSION_MAX_PAGES; pages++) {
     const page = await client.session.list(
-      { limit: SESSION_PAGE_SIZE, ...(cursor === undefined ? { order: "desc" } : { cursor }) },
+      {
+        limit: SESSION_PAGE_SIZE,
+        // Root sessions only: child sessions are never owned by this plugin.
+        ...(cursor === undefined ? { order: "desc", parentID: null } : { cursor }),
+      },
       { signal },
     );
     for (const info of page.data) {
@@ -461,8 +470,9 @@ async function fetchSessions(
     }
     cursor = page.cursor.next ?? undefined;
     if (page.data.length < SESSION_PAGE_SIZE || !cursor) break;
+    if (pages === SESSION_MAX_PAGES - 1) truncated = true;
   }
-  return { found, scanned };
+  return { found, scanned, truncated };
 }
 
 function makeGateway(
@@ -472,6 +482,8 @@ function makeGateway(
   let connection: Promise<Connection> | undefined;
   /** The last attempt to connect failed, so that retries are not reported as new failures. */
   let failing = false;
+  /** The last session scan hit the page ceiling, so repeated polls log at Debug. */
+  let scanTruncated = false;
   /** Sessions whose missing directory was already reported: every list asks about them again. */
   const missingLocations = new Set<string>();
 
@@ -644,12 +656,20 @@ function makeGateway(
     completedLimit: number,
     conversationID: string,
   ) {
-    const [{ found, scanned }, active] = yield* call("session.list", ({ client }, signal) =>
-      Promise.all([
-        fetchSessions(client, conversationID, signal),
-        client.session.active({ signal }),
-      ]),
+    const [{ found, scanned, truncated }, active] = yield* call(
+      "session.list",
+      ({ client }, signal) =>
+        Promise.all([
+          fetchSessions(client, conversationID, signal),
+          client.session.active({ signal }),
+        ]),
     );
+    if (truncated) {
+      log(logEvent(scanTruncated ? "Debug" : "Warn", "session.scan_truncated"));
+      scanTruncated = true;
+    } else {
+      scanTruncated = false;
+    }
     // The scan is bounded, so a running session can lie beyond it.
     const beyond = yield* Effect.forEach(
       Object.keys(active).filter((id) => !scanned.has(id)),
@@ -715,6 +735,16 @@ function makeGateway(
               { signal },
             ),
           ),
+        "write",
+      ),
+
+    archiveSession: (sessionID) =>
+      callSession(
+        "session.update",
+        sessionID,
+        async ({ client }, signal) => {
+          await client.session.update({ sessionID, archived: true }, { signal });
+        },
         "write",
       ),
 

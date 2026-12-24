@@ -88,6 +88,7 @@ export class FakeGateway implements OpenCodeGatewayApi {
   /** Leave prompts in the inbox, as while the session is busy. */
   queuePrompts = false;
   promptError: OpenCodeServiceError | UpstreamProtocolError | undefined;
+  archiveError: OpenCodeServiceError | SessionNotFoundError | UpstreamProtocolError | undefined;
   /** Accepts the prompt, then fails with this, as when the response is lost. */
   promptResponseError: OpenCodeServiceError | undefined;
   /** Rewrites the admitted text, as an OpenCode `prompt` hook can. */
@@ -416,6 +417,8 @@ export class FakeGateway implements OpenCodeGatewayApi {
       }),
     );
 
+  readonly archived: string[] = [];
+
   /** Like the server, returns an existing session unchanged when its ID is named again. */
   readonly createSession: OpenCodeGatewayApi["createSession"] = (input) =>
     Effect.sync(() => {
@@ -431,6 +434,19 @@ export class FakeGateway implements OpenCodeGatewayApi {
         rootConversationID: input.metadata[ROOT_CONVERSATION_METADATA_KEY],
       });
       return this.record(sessionID).session;
+    });
+
+  readonly archiveSession: OpenCodeGatewayApi["archiveSession"] = (sessionID) =>
+    Effect.suspend(() => {
+      if (this.archiveError) return Effect.fail(this.archiveError);
+      return this.lookup(sessionID).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            this.archived.push(sessionID);
+          }),
+        ),
+        Effect.asVoid,
+      );
     });
 
   readonly sendPrompt: OpenCodeGatewayApi["sendPrompt"] = (input) =>
