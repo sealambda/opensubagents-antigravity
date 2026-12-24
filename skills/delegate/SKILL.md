@@ -21,10 +21,11 @@ and native background task wakeup.
    worktree per writer and pass each worktree's absolute path as `directory`.
    Read-only subagents can share a directory.
 3. **Dispatch subagents.**
-   - Call `start` with `prompt` and `directory`. Pass a short 2 to 6 word
-     `title` for new sessions, or omit it to let OpenCode name the session.
-     Optionally pass `model` (new sessions only), `agent`, or `sessionID` to
-     resume a managed session.
+   - Call `start` with `prompt` and `directory`. Pass a short, distinct 2 to 6
+     word `title` for parallel subagents so stacked cards stay easy to tell
+     apart. Omit `title` on a single session to let OpenCode name it. Optionally
+     pass `model` (new sessions only), `agent`, or `sessionID` to resume a
+     managed session.
    - `start` returns `{ sessionID, messageID }` immediately and mounts a live
      inline card in Antigravity Desktop.
    - Launch all independent parallel `start` calls before calling `wait`.

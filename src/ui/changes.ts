@@ -21,6 +21,10 @@ export interface ChangesOptions {
   readonly diffsSkipped?: boolean;
   /** A Retry diff read is out, so another press would only restart it. */
   readonly retryingDiff?: boolean | undefined;
+  /** Whether the changed-files disclosure starts expanded (true in side pane, false inline). */
+  readonly defaultOpen?: boolean;
+  /** Boxed card in the side pane; flush bottom disclosure row in an inline card. */
+  readonly variant?: "boxed" | "row";
 }
 
 /** What a failed diff read leaves: the files of an earlier read of the turn, or none. */
@@ -110,26 +114,40 @@ export function changesTray(
 ): ComponentChild {
   const { diffs, omittedDiffCount = 0, diffFailed, messageID, workspaceUri } = detail;
   if (diffs.length === 0 && !omittedDiffCount && !diffFailed && !options.diffsSkipped) return null;
+  const row = options.variant === "row";
+  const defaultOpen = options.defaultOpen ?? !row;
   const total = diffs.length + omittedDiffCount;
   const sum = (side: "additions" | "deletions") =>
     diffs.reduce((count, diff) => count + diff[side], 0);
+  const notePad = row ? "w-full border-t border-line-subtle px-4 py-2" : "";
   return h(
     "section",
-    { key: "changes", class: "flex min-w-0 flex-col items-start gap-1", "aria-label": "Changes" },
+    {
+      key: "changes",
+      class: row ? "flex min-w-0 flex-col" : "flex min-w-0 flex-col items-start gap-1",
+      "aria-label": "Changes",
+    },
     diffs.length > 0
       ? h(
           "details",
           {
             key: `tray:${messageID}`,
-            class: "group w-full min-w-0 rounded-md border border-line-primary",
-            open: true,
+            class: row
+              ? "group w-full min-w-0 border-t border-line-subtle"
+              : "group w-full min-w-0 rounded-md border border-line-primary",
+            open: defaultOpen,
           },
           h(
             "summary",
-            { class: `${TRIANGLE_SUMMARY} px-3 py-2` },
+            {
+              class: row
+                ? `${TRIANGLE_SUMMARY} px-4 py-2 text-xs font-medium text-fg-secondary hover:text-fg-primary`
+                : `${TRIANGLE_SUMMARY} px-3 py-2`,
+              "data-focus": "changes",
+            },
             h(
               "span",
-              { class: "text-sm font-medium" },
+              { class: row ? "text-xs font-medium" : "text-sm font-medium" },
               `${total} file${total === 1 ? "" : "s"} changed`,
             ),
             separator(),
@@ -151,12 +169,19 @@ export function changesTray(
         )
       : null,
     omittedDiffCount
-      ? h("p", { key: "omitted", class: NOTE }, `Changed files not shown: ${omittedDiffCount}`)
+      ? h(
+          "p",
+          { key: "omitted", class: `${NOTE} ${notePad}`.trim() },
+          `Changed files not shown: ${omittedDiffCount}`,
+        )
       : null,
     diffFailed
       ? h(
           "div",
-          { key: "failed", class: "flex flex-wrap items-center gap-2" },
+          {
+            key: "failed",
+            class: `flex flex-wrap items-center gap-2 ${notePad}`.trim(),
+          },
           h("p", { class: NOTE }, diffFailedNote(detail)),
           // Halted updates offer Reconnect instead.
           callbacks.onRetryDiff && !options.canReconnect
@@ -178,7 +203,7 @@ export function changesTray(
     options.diffsSkipped
       ? h(
           "p",
-          { key: "skipped", class: NOTE },
+          { key: "skipped", class: `${NOTE} ${notePad}`.trim() },
           "Changed files were left out to fit the size limit.",
         )
       : null,

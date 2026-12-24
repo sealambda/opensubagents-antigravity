@@ -42,6 +42,9 @@ const FOLLOW_SLACK_PX = 48;
 /** A longer prompt shows this much of itself until asked for the rest. */
 const PROMPT_PREVIEW_LINES = 4;
 const PROMPT_PREVIEW_CHARS = 280;
+/** A finished inline result clamps past this height until the reader asks for all of it. */
+const RESULT_PREVIEW_LINES = 8;
+const RESULT_PREVIEW_CHARS = 520;
 /** Runs of these, once done, say little one by one. */
 const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "read",
@@ -78,7 +81,7 @@ export function UserPrompt({
         "flex min-w-0 flex-col items-start gap-2 rounded-r-md border-l-[3px] border-line-control bg-bg-secondary px-4 py-3",
       "data-prompt": "",
     },
-    h("p", { class: `${NOTE} font-medium` }, queued ? "Queued follow-up" : "You"),
+    h("p", { class: `${NOTE} font-medium` }, queued ? "Queued follow-up" : "Prompt"),
     h(
       "p",
       { id: textID, class: "wrap-anywhere whitespace-pre-wrap" },
@@ -141,6 +144,58 @@ function TextBlock(props: {
       ? h("p", { class: NOTE }, "Text clipped; open the session in OpenCode for all of it.")
       : null,
   );
+}
+
+/** Clamped final assistant result for a settled inline card. */
+export function ResultPreview(props: {
+  readonly id: string;
+  readonly text: string;
+  readonly clipped?: boolean | undefined;
+  readonly raw: boolean;
+  readonly headingBaseLevel: HeadingLevel;
+  readonly callbacks: RenderCallbacks;
+}): ComponentChild {
+  const { id, text, clipped, raw, headingBaseLevel, callbacks } = props;
+  const [expanded, setExpanded] = useState(false);
+  const long = text.split("\n").length > RESULT_PREVIEW_LINES || text.length > RESULT_PREVIEW_CHARS;
+  const bodyID = `result-${id}`;
+  return h(
+    "div",
+    { class: "flex min-w-0 flex-col items-start gap-2" },
+    h(
+      "div",
+      { id: bodyID, class: `min-w-0 w-full ${long && !expanded ? "line-clamp-8" : ""}` },
+      h(TextBlock, { text, clipped, raw, headingBaseLevel, callbacks }),
+    ),
+    long
+      ? h(
+          "button",
+          {
+            type: "button",
+            class: `${GHOST_BUTTON} -ml-2.5 text-fg-primary`,
+            "aria-expanded": expanded ? "true" : "false",
+            "aria-controls": bodyID,
+            "data-focus": bodyID,
+            onClick: () => setExpanded(!expanded),
+          },
+          expanded ? "Show less" : "Show full result",
+        )
+      : null,
+  );
+}
+
+/** Step and failure summary for an inline Activity disclosure row (no middots or em-dashes). */
+export function activitySummary(parts: readonly TurnPart[]): string {
+  let steps = 0;
+  let failed = 0;
+  for (const part of parts) {
+    if (part.type !== "tool") continue;
+    steps += 1;
+    if (part.tool.status === "error") failed += 1;
+  }
+  if (steps === 0) return "";
+  const count = `${steps} step${steps === 1 ? "" : "s"}`;
+  return failed > 0 ? `${count}, ${failed} failed` : count;
 }
 
 /** What a loaded copy of a tool call still lacks: the server may clip it, OpenCode may truncate. */
@@ -378,6 +433,10 @@ export interface TranscriptProps {
   /** Queued follow-ups whose withdrawal is under way, by message ID. */
   readonly withdrawing: ReadonlySet<string> | undefined;
   readonly callbacks: RenderCallbacks;
+  /** Auto-follow new output and offer Jump to latest (side pane only; false in inline cards). */
+  readonly follow?: boolean;
+  /** Keep only the trailing N rendered rows (live preview in inline cards). */
+  readonly tailLimit?: number;
 }
 
 export function isQueuedPrompt(part: TurnPart): boolean {
@@ -471,17 +530,32 @@ function streamRows(
   return rows;
 }
 
-/** Whether `box` shows the end of what it scrolls. */
-function atEnd(box: Element): boolean {
-  return box.scrollHeight - box.scrollTop - box.clientHeight <= FOLLOW_SLACK_PX;
+/** Where the transcript ends inside `box` (stopping before any changed-files tray below it). */
+function transcriptEnd(box: Element, list: HTMLElement | null): number {
+  if (list) {
+    const rect = list.getBoundingClientRect();
+    if (rect.height > 0) {
+      if (box === document.documentElement) return rect.bottom + window.scrollY;
+      return rect.bottom - box.getBoundingClientRect().top + box.scrollTop;
+    }
+  }
+  return box.scrollHeight;
+}
+
+/** Whether `box` shows the end of the transcript. */
+function atEnd(box: Element, list: HTMLElement | null): boolean {
+  return transcriptEnd(box, list) - box.scrollTop - box.clientHeight <= FOLLOW_SLACK_PX;
 }
 
 /**
- * The turn oldest first, following new output while the reader is at its end. It does not scroll
- * itself: the pane does where it is split, else the document.
+ * The turn oldest first, following new output while the reader is at its end (when `follow` is
+ * enabled in the side pane). It does not scroll itself: the pane does where it is split, else the
+ * document.
  */
 export function Transcript(props: TranscriptProps): ComponentChild {
+  const follow = props.follow ?? true;
   const list = useRef<HTMLDivElement>(null);
+  const jumpButton = useRef<HTMLButtonElement>(null);
   const mounted = useRef(false);
   const [behind, setBehind] = useState(false);
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set<string>());
@@ -506,12 +580,13 @@ export function Transcript(props: TranscriptProps): ComponentChild {
 
   function toEnd(): void {
     const box = scroller();
-    box.scrollTop = box.scrollHeight;
+    const target = Math.max(0, transcriptEnd(box, list.current) - box.clientHeight);
+    box.scrollTop = target;
   }
 
   // Measured before this render reaches the DOM, so it also counts what grew without a scroll,
   // such as a tool call the reader opened.
-  const following = list.current !== null && atEnd(scroller());
+  const following = follow && list.current !== null && atEnd(scroller(), list.current);
 
   /** Scrolling could carry a focused control out of sight (WCAG 2.2, Focus Not Obscured). */
   function holdsFocus(): boolean {
@@ -520,26 +595,42 @@ export function Transcript(props: TranscriptProps): ComponentChild {
     return area !== null && active !== area && area.contains(active);
   }
 
+  function syncBehind(): void {
+    const next = !atEnd(scroller(), list.current);
+    if (!next && jumpButton.current && document.activeElement === jumpButton.current) {
+      list.current?.focus({ preventScroll: true });
+    }
+    setBehind(next);
+  }
+
   useLayoutEffect(() => {
+    if (!follow) return;
     // A newly shown turn starts at its top, where the title and the status are.
     if (!mounted.current) {
       mounted.current = true;
       return;
     }
     if (following && !holdsFocus()) toEnd();
-    else setBehind(!atEnd(scroller()));
-  }, [props.parts]);
+    else syncBehind();
+  }, [follow, props.parts]);
 
   useEffect(() => {
-    const update = () => setBehind(!atEnd(scroller()));
+    if (!follow) return;
     const box = column();
-    box?.addEventListener("scroll", update, { passive: true });
-    window.addEventListener("scroll", update, { passive: true });
+    box?.addEventListener("scroll", syncBehind, { passive: true });
+    window.addEventListener("scroll", syncBehind, { passive: true });
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(syncBehind);
+      if (box) observer.observe(box);
+      if (list.current) observer.observe(list.current);
+    }
     return () => {
-      box?.removeEventListener("scroll", update);
-      window.removeEventListener("scroll", update);
+      box?.removeEventListener("scroll", syncBehind);
+      window.removeEventListener("scroll", syncBehind);
+      observer?.disconnect();
     };
-  }, []);
+  }, [follow]);
 
   function jump(): void {
     setBehind(false);
@@ -548,6 +639,10 @@ export function Transcript(props: TranscriptProps): ComponentChild {
     list.current?.focus({ preventScroll: true });
   }
 
+  const allRows = streamRows(props, { opened, onToggle });
+  const rows = props.tailLimit === undefined ? allRows : allRows.slice(-props.tailLimit);
+  const label = props.tailLimit === undefined ? "Transcript" : "Latest activity";
+
   return h(
     "div",
     { class: "flex min-w-0 flex-col gap-1" },
@@ -555,17 +650,21 @@ export function Transcript(props: TranscriptProps): ComponentChild {
       "div",
       {
         ref: list,
-        class: "flex min-w-0 flex-col gap-3",
+        class:
+          props.tailLimit === undefined
+            ? "flex min-w-0 flex-col gap-3"
+            : "flex min-h-24 min-w-0 flex-col gap-2",
         role: "group",
-        "aria-label": "Transcript",
+        "aria-label": label,
         tabIndex: -1,
       },
-      streamRows(props, { opened, onToggle }),
+      rows,
     ),
-    behind
+    follow && behind
       ? h(
           "button",
           {
+            ref: jumpButton,
             type: "button",
             class: `${BUTTON} sticky bottom-2 self-center bg-bg-primary`,
             onClick: jump,

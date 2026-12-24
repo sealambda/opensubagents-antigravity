@@ -64,8 +64,8 @@ function metricCell(label: string, value: ComponentChild, title?: string): Compo
   );
 }
 
-/** Full live session totals unfolded right inside the top status dashboard. */
-function usageDetails(detail: StatusDetailOutput): ComponentChild {
+/** Full live session totals and session/workspace metadata (shared by side pane and inline card). */
+export function usageGrid(detail: StatusDetailOutput): ComponentChild {
   const { tokens } = detail;
   const workspace = basenameOf(detail.directory);
   const entries = [
@@ -77,6 +77,47 @@ function usageDetails(detail: StatusDetailOutput): ComponentChild {
     ["Cost", formatCost(detail.cost) ?? "Not reported"],
   ] as const;
 
+  return h(
+    "div",
+    { class: "flex min-w-0 flex-col gap-3" },
+    h(
+      "section",
+      { "aria-label": "Session total" },
+      h(
+        "dl",
+        { class: "grid grid-cols-2 gap-x-4 gap-y-2.5 @[30rem]:grid-cols-3" },
+        entries.map(([term, value]) => metricCell(term, value)),
+      ),
+    ),
+    h(
+      "dl",
+      { class: "grid grid-cols-1 gap-2 border-t border-line-subtle pt-2.5 @[30rem]:grid-cols-2" },
+      h(
+        "div",
+        { class: "flex min-w-0 flex-col gap-0.5" },
+        h("dt", { class: "text-xs text-fg-secondary" }, "Session"),
+        h(
+          "dd",
+          { class: "min-w-0" },
+          h("code", { class: "font-mono text-xs wrap-anywhere select-all" }, detail.sessionID),
+        ),
+      ),
+      h(
+        "div",
+        { class: "flex min-w-0 flex-col gap-0.5" },
+        h("dt", { class: "text-xs text-fg-secondary" }, "Workspace"),
+        h(
+          "dd",
+          { class: "min-w-0 truncate font-mono text-xs", title: detail.directory },
+          workspace,
+        ),
+      ),
+    ),
+  );
+}
+
+/** Full live session totals unfolded right inside the top status dashboard. */
+function usageDetails(detail: StatusDetailOutput): ComponentChild {
   return h(
     "details",
     { class: "group/usage min-w-0 border-t border-line-subtle pt-2" },
@@ -93,54 +134,12 @@ function usageDetails(detail: StatusDetailOutput): ComponentChild {
         "›",
       ),
     ),
-    h(
-      "div",
-      { class: "flex min-w-0 flex-col gap-3 pt-2.5" },
-      h(
-        "section",
-        { "aria-label": "Session total" },
-        h(
-          "dl",
-          { class: "grid grid-cols-2 gap-x-4 gap-y-2.5 @[30rem]:grid-cols-3" },
-          entries.map(([term, value]) => metricCell(term, value)),
-        ),
-      ),
-      h(
-        "dl",
-        { class: "grid grid-cols-1 gap-2 border-t border-line-subtle pt-2.5 @[30rem]:grid-cols-2" },
-        h(
-          "div",
-          { class: "flex min-w-0 flex-col gap-0.5" },
-          h("dt", { class: "text-xs text-fg-secondary" }, "Session"),
-          h(
-            "dd",
-            { class: "min-w-0" },
-            h("code", { class: "font-mono text-xs wrap-anywhere select-all" }, detail.sessionID),
-          ),
-        ),
-        h(
-          "div",
-          { class: "flex min-w-0 flex-col gap-0.5" },
-          h("dt", { class: "text-xs text-fg-secondary" }, "Workspace"),
-          h(
-            "dd",
-            { class: "min-w-0 truncate font-mono text-xs", title: detail.directory },
-            workspace,
-          ),
-        ),
-      ),
-    ),
+    h("div", { class: "pt-2.5" }, usageGrid(detail)),
   );
 }
 
-/**
- * Top control bar and live subagent status dashboard (DESIGN.md §5). Shows title, state, turn
- * actions, provider/model/effort, elapsed time, live token/cost totals, and expandable usage and
- * session details before the prompt and trace.
- */
-export function TurnDashboard(props: TurnDashboardProps): ComponentChild {
-  const { heading, titleID, detail, prose, raw, paused, pausable, stopping, nowMs, callbacks } =
-    props;
+/** Shared clipboard write with keyboard-accessible manual fallback. */
+function useCopyAction(prose: string, onAnnounce: RenderCallbacks["onAnnounce"]) {
   const [copied, setCopied] = useState<"clipboard" | "reader" | null>(null);
   const [manual, setManual] = useState(false);
   const source = useRef<HTMLPreElement>(null);
@@ -167,17 +166,29 @@ export function TurnDashboard(props: TurnDashboardProps): ComponentChild {
       if (!mounted.current) return;
       setManual(false);
       setCopied("clipboard");
-      callbacks.onAnnounce?.("Copied markdown");
+      onAnnounce?.("Copied markdown");
     } catch {
       if (!mounted.current) return;
       setManual(true);
       setCopied("reader");
-      callbacks.onAnnounce?.(`Press ${shortcut} to copy the selected markdown`);
+      onAnnounce?.(`Press ${shortcut} to copy the selected markdown`);
     }
   }
 
   let copyLabel = "Copy";
   if (copied) copyLabel = copied === "clipboard" ? "Copied" : `Press ${shortcut}`;
+  return { copy, copyLabel, manual, source };
+}
+
+/**
+ * Top control bar and live subagent status dashboard (DESIGN.md §5). Shows title, state, turn
+ * actions, provider/model/effort, elapsed time, live token/cost totals, and expandable usage and
+ * session details before the prompt and trace.
+ */
+export function TurnDashboard(props: TurnDashboardProps): ComponentChild {
+  const { heading, titleID, detail, prose, raw, paused, pausable, stopping, nowMs, callbacks } =
+    props;
+  const { copy, copyLabel, manual, source } = useCopyAction(prose, callbacks.onAnnounce);
 
   const { sessionID, messageID, state, turnToken: token } = detail;
   const incarnation = incarnationOf(detail);
@@ -241,6 +252,21 @@ export function TurnDashboard(props: TurnDashboardProps): ComponentChild {
               copyLabel,
             )
           : null,
+        !isSettledTurn(detail) && messageID
+          ? h(
+              "button",
+              {
+                key: stopKey,
+                type: "button",
+                class: DANGER_BUTTON,
+                "aria-disabled": stopping ? "true" : "false",
+                "data-focus": stopKey,
+                onClick: () =>
+                  stopping || callbacks.onStop?.({ sessionID, messageID, incarnation, token }),
+              },
+              stopping ? "Stopping…" : "Stop",
+            )
+          : null,
         overflowMenu("turn", [
           pausable ? pauseItem("turn", paused, callbacks) : null,
           prose
@@ -259,21 +285,6 @@ export function TurnDashboard(props: TurnDashboardProps): ComponentChild {
               )
             : null,
         ]),
-        !isSettledTurn(detail) && messageID
-          ? h(
-              "button",
-              {
-                key: stopKey,
-                type: "button",
-                class: `${DANGER_BUTTON} ml-1`,
-                "aria-disabled": stopping ? "true" : "false",
-                "data-focus": stopKey,
-                onClick: () =>
-                  stopping || callbacks.onStop?.({ sessionID, messageID, incarnation, token }),
-              },
-              stopping ? "Stopping…" : "Stop",
-            )
-          : null,
       ),
     ),
     manual ? codeBlock(prose, { key: "source", ref: source }) : null,
@@ -295,6 +306,194 @@ export function TurnDashboard(props: TurnDashboardProps): ComponentChild {
         formattedCost ? metricCell("Cost", formattedCost) : null,
       ),
       usageDetails(detail),
+    ),
+  );
+}
+
+/** One compact inline metric inside the inline card's status strip. */
+function inlineMetric(label: string, value: ComponentChild, title?: string): ComponentChild {
+  return h(
+    "div",
+    { key: label, class: "inline-flex min-w-0 items-center gap-1" },
+    h("dt", { class: "sr-only" }, label),
+    h("dd", { class: "min-w-0 truncate", title }, value),
+  );
+}
+
+/**
+ * Compact header band for an inline chat card: tinted surface with bottom hairline, 2-line title,
+ * right-aligned actions (`Stop` while active, `Copy` once settled, `⋯` always last), and a single
+ * compact status line.
+ */
+export function InlineCardHeader(props: Omit<TurnDashboardProps, "heading">): ComponentChild {
+  const { titleID, detail, prose, raw, paused, pausable, stopping, nowMs, callbacks } = props;
+  const { copy, copyLabel, manual, source } = useCopyAction(prose, callbacks.onAnnounce);
+
+  const { sessionID, messageID, state, turnToken: token } = detail;
+  const settled = isSettledTurn(detail);
+  const incarnation = incarnationOf(detail);
+  const stopKey = `stop:${sessionID}:${messageID}:${incarnation}`;
+  const end = isTerminalState(state) ? (detail.completedAt ?? detail.updatedAt) : nowMs;
+  const elapsed = formatDuration(end - detail.startedAt);
+  const silent = state === "running" && !detail.retry ? nowMs - lastActivityAt(detail) : 0;
+  const parsed = parseModel(detail.model);
+  const modelLabel = parsed.effort ? `${parsed.model} (${parsed.effort})` : parsed.model;
+  const totalTokens = Object.values(detail.tokens).reduce((sum, count) => sum + count, 0);
+  const formattedCost = formatCost(detail.cost);
+
+  return h(
+    "header",
+    {
+      class: "flex min-w-0 flex-col gap-2 border-b border-line-primary bg-bg-secondary px-4 py-3",
+      "data-card-header": "",
+    },
+    h(
+      "div",
+      { class: "flex min-w-0 items-start justify-between gap-3" },
+      h(
+        "h1",
+        {
+          id: titleID,
+          class: "min-w-0 grow line-clamp-2 text-md font-semibold wrap-anywhere",
+          tabIndex: -1,
+          "data-focus-fallback": "",
+        },
+        cleanSessionTitle(detail.title) || sessionID,
+      ),
+      h(
+        "div",
+        { class: "flex shrink-0 items-center gap-1" },
+        !settled && messageID
+          ? h(
+              "button",
+              {
+                key: stopKey,
+                type: "button",
+                class: DANGER_BUTTON,
+                "aria-disabled": stopping ? "true" : "false",
+                "data-focus": stopKey,
+                onClick: () =>
+                  stopping || callbacks.onStop?.({ sessionID, messageID, incarnation, token }),
+              },
+              stopping ? "Stopping…" : "Stop",
+            )
+          : null,
+        settled && prose
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: GHOST_BUTTON,
+                "data-focus": "copy",
+                onClick: () => void copy(),
+              },
+              copyLabel,
+            )
+          : null,
+        overflowMenu("turn", [
+          pausable ? pauseItem("turn", paused, callbacks) : null,
+          !settled && prose
+            ? h(
+                "button",
+                {
+                  key: "copy-menu",
+                  type: "button",
+                  class: `${GHOST_BUTTON} w-full justify-start text-fg-primary`,
+                  "data-focus": "copy",
+                  onClick: () => void copy(),
+                },
+                copyLabel === "Copy" ? "Copy markdown" : copyLabel,
+              )
+            : null,
+          prose
+            ? h(
+                "button",
+                {
+                  key: "raw",
+                  type: "button",
+                  class: `${GHOST_BUTTON} w-full justify-start text-fg-primary`,
+                  "aria-pressed": raw ? "true" : "false",
+                  "data-focus": "raw",
+                  onClick: () => callbacks.onToggleRaw?.(),
+                },
+                raw ? h("span", { "aria-hidden": "true" }, "✓") : null,
+                "Raw markdown",
+              )
+            : null,
+        ]),
+      ),
+    ),
+    h(
+      "dl",
+      {
+        class:
+          "flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary tabular-nums",
+        "aria-label": "Subagent status",
+        "data-dashboard": "",
+      },
+      inlineMetric(
+        "Status",
+        h(
+          "span",
+          { class: "inline-flex items-center gap-1.5 font-medium text-fg-primary" },
+          statusGlyph(state),
+          STATE_LABELS[state],
+        ),
+      ),
+      detail.queued ? [separator(), inlineMetric("Queue", "Queued")] : null,
+      silent >= STALE_ACTIVITY_HINT_MS
+        ? [separator(), inlineMetric("Activity", `No output for ${Math.floor(silent / 60_000)}m`)]
+        : null,
+      separator(),
+      inlineMetric("Model", modelLabel, detail.model ?? modelLabel),
+      separator(),
+      inlineMetric("Elapsed", h("span", { "data-elapsed": "" }, elapsed)),
+      separator(),
+      inlineMetric("Tokens", `${formatTokens(totalTokens)} tokens`),
+      formattedCost ? [separator(), inlineMetric("Cost", formattedCost)] : null,
+    ),
+    manual ? codeBlock(prose, { key: "source", ref: source }) : null,
+  );
+}
+
+/** Matching header band while `start` is waiting for its first snapshot (prevents remount jump). */
+export function InlinePlaceholderHeader(props: {
+  readonly titleID: string;
+  readonly title: string;
+  readonly statusLabel: string;
+}): ComponentChild {
+  return h(
+    "header",
+    {
+      class: "flex min-w-0 flex-col gap-2 border-b border-line-primary bg-bg-secondary px-4 py-3",
+      "data-card-header": "",
+    },
+    h(
+      "h1",
+      {
+        id: props.titleID,
+        class: "min-w-0 line-clamp-2 text-md font-semibold wrap-anywhere",
+        tabIndex: -1,
+        "data-focus-fallback": "",
+      },
+      props.title,
+    ),
+    h(
+      "dl",
+      {
+        class: "flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary",
+        "aria-label": "Subagent status",
+        "data-dashboard": "",
+      },
+      inlineMetric(
+        "Status",
+        h(
+          "span",
+          { class: "inline-flex items-center gap-1.5 font-medium text-fg-primary" },
+          statusGlyph("pending"),
+          props.statusLabel,
+        ),
+      ),
     ),
   );
 }

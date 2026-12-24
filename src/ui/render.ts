@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { type ComponentChild, type ComponentChildren, h, render } from "preact";
+import { useState } from "preact/hooks";
 import { AUX_PANE_TITLE, OPENCODE_URL, SEALAMBDA_URL } from "../shared/constants.js";
 import type {
   RetryView,
@@ -7,10 +8,16 @@ import type {
   StatusDetailOutput,
   TurnOutline,
   TurnPart,
+  TurnUserPart,
 } from "../shared/schema.js";
 import { cleanSessionTitle } from "../shared/title.js";
 import { type ChangesOptions, changesTray } from "./changes.js";
-import { TurnDashboard } from "./dashboard.js";
+import {
+  InlineCardHeader,
+  InlinePlaceholderHeader,
+  TurnDashboard,
+  usageGrid,
+} from "./dashboard.js";
 import {
   BUTTON,
   externalLink,
@@ -33,7 +40,14 @@ import {
   STATE_LABELS,
 } from "./helpers.js";
 import type { SessionGroups } from "./sessions.js";
-import { type ToolLoad, Transcript, UserPrompt, unlistedTools } from "./transcript.js";
+import {
+  activitySummary,
+  ResultPreview,
+  type ToolLoad,
+  Transcript,
+  UserPrompt,
+  unlistedTools,
+} from "./transcript.js";
 
 export type { RenderCallbacks } from "./elements.js";
 
@@ -63,6 +77,8 @@ export interface RenderOptions extends ChangesOptions {
   readonly raw?: boolean;
   /** The prompt of the `start` call, shown until the server sends it back. */
   readonly prompt?: string | null;
+  /** The optional `title` of the `start` call, shown in the placeholder before load. */
+  readonly promptTitle?: string | null;
   readonly toolLoads?: ReadonlyMap<string, ToolLoad>;
   /** Queued follow-ups whose withdrawal is under way, by message ID. */
   readonly withdrawing?: ReadonlySet<string>;
@@ -367,14 +383,7 @@ function turnView(
 ): ComponentChild {
   const { sessionID, messageID } = detail;
   const titleID = `title-${sessionID}`;
-  const own: readonly TurnPart[] =
-    detail.parts.length === 0 && detail.text
-      ? [{ type: "text", id: "response", text: detail.text, clipped: detail.textClipped }]
-      : detail.parts;
-  const parts: readonly TurnPart[] =
-    options.prompt && !own.some((part) => part.type === "user")
-      ? [{ type: "user", id: "prompt", text: options.prompt }, ...own]
-      : own;
+  const parts = turnPartsOf(detail, options.prompt);
   const prose = parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n");
   const nowMs = options.nowMs ?? Date.now();
   return h(
@@ -431,30 +440,238 @@ function fallbackText(className: string, message: string): ComponentChild {
   return h("p", { class: className, tabIndex: -1, "data-focus-fallback": "" }, message);
 }
 
-/** A card with no turn to show yet: waiting for the host, or reporting why nothing loaded. */
+const INLINE_CARD_ROOT = "flex min-h-40 min-w-0 flex-col";
+const INLINE_ROW_SUMMARY = `${TRIANGLE_SUMMARY} px-4 py-2 text-xs font-medium text-fg-secondary hover:text-fg-primary`;
+const INLINE_TAIL_ROWS = 3;
+
+function turnPartsOf(
+  detail: StatusDetailOutput,
+  prompt: string | null | undefined,
+): readonly TurnPart[] {
+  const own: readonly TurnPart[] =
+    detail.parts.length === 0 && detail.text
+      ? [{ type: "text", id: "response", text: detail.text, clipped: detail.textClipped }]
+      : detail.parts;
+  return prompt && !own.some((part) => part.type === "user")
+    ? [{ type: "user", id: "prompt", text: prompt }, ...own]
+    : own;
+}
+
+/**
+ * Compact inline card body + bottom disclosure rows. Keeps resting height around 300–400 px
+ * without internal scroll traps while letting the reader expand full activity, diffs, and prompt
+ * + usage directly inline.
+ */
+function InlineCard(props: {
+  readonly detail: StatusDetailOutput;
+  readonly callbacks: RenderCallbacks;
+  readonly options: RenderOptions;
+}): ComponentChild {
+  const { detail, callbacks, options } = props;
+  const [activityOpen, setActivityOpen] = useState(false);
+  const { sessionID, messageID } = detail;
+  const titleID = `title-${sessionID}`;
+  const parts = turnPartsOf(detail, options.prompt);
+  const initialPrompt = parts.find(
+    (part): part is TurnUserPart => part.type === "user" && part.queued !== true,
+  );
+  const activityParts = parts.filter((part) => part !== initialPrompt);
+  const textParts = activityParts.filter((part) => part.type === "text");
+  const finalText = textParts.at(-1);
+  const prose = textParts.map((part) => part.text).join("\n\n");
+  const nowMs = options.nowMs ?? Date.now();
+  const settled = isSettledTurn(detail);
+  const terminal = isTerminalState(detail.state);
+  const unlisted = unlistedTools(activityParts, detail.workspaceUri, options.toolLoads, callbacks);
+  const hasActivity = activityParts.length > 0 || unlisted !== null;
+  const stepSummary = activitySummary(activityParts);
+  const workspace = basenameOf(detail.directory);
+
+  let preview: ComponentChild = null;
+  if (terminal && finalText) {
+    preview = h(
+      "section",
+      { key: "result", "aria-label": "Result" },
+      h(ResultPreview, {
+        key: `result:${messageID}:${finalText.id}`,
+        id: `${messageID ?? sessionID}-${finalText.id}`,
+        text: finalText.text,
+        clipped: finalText.clipped,
+        raw: options.raw ?? false,
+        headingBaseLevel: 2,
+        callbacks,
+      }),
+    );
+  } else if (!activityOpen) {
+    if (activityParts.length > 0) {
+      preview = h(
+        "div",
+        { key: "preview", class: "flex min-w-0 flex-col gap-2" },
+        unlisted,
+        h(Transcript, {
+          key: `tail:${messageID}`,
+          parts: activityParts,
+          workspaceUri: detail.workspaceUri,
+          headingBaseLevel: 2,
+          toolLoads: options.toolLoads,
+          raw: options.raw ?? false,
+          withdrawing: options.withdrawing,
+          callbacks,
+          follow: false,
+          tailLimit: INLINE_TAIL_ROWS,
+        }),
+      );
+    } else if (unlisted) {
+      preview = unlisted;
+    } else if (!terminal) {
+      preview = h(
+        "p",
+        { key: "waiting", class: `flex min-h-12 items-center ${MUTED}` },
+        "Waiting for output…",
+      );
+    }
+  }
+
+  return h(
+    "div",
+    { class: "contents" },
+    h(InlineCardHeader, {
+      key: "card-header",
+      titleID,
+      detail,
+      prose,
+      raw: options.raw ?? false,
+      paused: options.paused ?? false,
+      pausable: !options.canReconnect && !settled,
+      stopping: options.stopping ?? false,
+      nowMs,
+      callbacks,
+    }),
+    h(
+      "div",
+      { class: "flex min-w-0 flex-col gap-3 p-4" },
+      detail.queued && terminal
+        ? h("p", { key: "parked", class: NOTE }, "Still queued and has not run.")
+        : null,
+      alerts(detail, nowMs),
+      banner(callbacks, options),
+      preview,
+    ),
+    hasActivity
+      ? h(
+          "details",
+          {
+            key: `activity:${messageID}`,
+            class: "group min-w-0 border-t border-line-subtle",
+            open: activityOpen,
+            onToggle: (event: Event) => {
+              setActivityOpen((event.currentTarget as HTMLDetailsElement).open);
+            },
+          },
+          h(
+            "summary",
+            { class: INLINE_ROW_SUMMARY, "data-focus": "activity" },
+            h("span", null, "Activity"),
+            stepSummary
+              ? [separator(), h("span", { class: `ml-auto tabular-nums ${NOTE}` }, stepSummary)]
+              : null,
+          ),
+          activityOpen
+            ? h(
+                "div",
+                { class: "flex min-w-0 flex-col gap-3 px-4 pb-3" },
+                unlisted,
+                activityParts.length > 0
+                  ? h(Transcript, {
+                      key: `transcript:${messageID}`,
+                      parts: activityParts,
+                      workspaceUri: detail.workspaceUri,
+                      headingBaseLevel: 2,
+                      toolLoads: options.toolLoads,
+                      raw: options.raw ?? false,
+                      withdrawing: options.withdrawing,
+                      callbacks,
+                      follow: false,
+                    })
+                  : null,
+              )
+            : null,
+        )
+      : null,
+    changesTray(detail, callbacks, { ...options, defaultOpen: false, variant: "row" }),
+    h(
+      "details",
+      {
+        key: `prompt-usage:${messageID}`,
+        class: "group min-w-0 border-t border-line-subtle",
+      },
+      h(
+        "summary",
+        { class: INLINE_ROW_SUMMARY, "data-focus": "prompt-usage" },
+        h("span", null, "Prompt & usage"),
+        separator(),
+        h(
+          "span",
+          { class: `ml-auto truncate font-mono ${NOTE}`, title: detail.directory },
+          workspace,
+        ),
+      ),
+      h(
+        "div",
+        { class: "flex min-w-0 flex-col gap-3 px-4 pb-3" },
+        initialPrompt ? h(UserPrompt, { part: initialPrompt }) : null,
+        usageGrid(detail),
+      ),
+    ),
+    detail.truncated
+      ? h(
+          "p",
+          { key: "truncated", class: `${NOTE} border-t border-line-subtle px-4 py-2` },
+          "Output truncated; open the session in OpenCode for all of it.",
+        )
+      : null,
+  );
+}
+
+/** A card with no turn to show yet: shares the inline card skeleton so load never remounts. */
 export function renderPlaceholder(
   root: HTMLElement,
   message: string,
   callbacks: RenderCallbacks = {},
   options: RenderOptions = {},
 ): void {
-  const { prompt } = options;
+  const { prompt, promptTitle } = options;
+  const titleID = "title-placeholder";
+  const heading =
+    cleanSessionTitle(promptTitle ?? "") || cleanSessionTitle(prompt ?? "") || "Subagent";
+  const statusLabel = prompt || promptTitle ? "Starting" : "Waiting";
   render(
     h(
-      "article",
-      { class: CARD },
-      prompt
-        ? [
-            h(
-              "h1",
-              { class: "text-md font-semibold wrap-anywhere" },
-              cleanSessionTitle(prompt) || "Subagent",
-            ),
-            h(UserPrompt, { part: { type: "user", id: "prompt", text: prompt } }),
-          ]
-        : null,
-      fallbackText(MUTED, message),
-      banner(callbacks, options),
+      "div",
+      { class: "@container" },
+      h(
+        "article",
+        { class: INLINE_CARD_ROOT, "aria-labelledby": titleID },
+        h(InlinePlaceholderHeader, { key: "card-header", titleID, title: heading, statusLabel }),
+        h(
+          "div",
+          { class: "flex min-w-0 flex-col gap-3 p-4" },
+          fallbackText(`flex min-h-12 items-center ${MUTED}`, message),
+          banner(callbacks, options),
+        ),
+        prompt
+          ? h(
+              "details",
+              { class: "group min-w-0 border-t border-line-subtle" },
+              h("summary", { class: INLINE_ROW_SUMMARY, "data-focus": "prompt-usage" }, "Prompt"),
+              h(
+                "div",
+                { class: "px-4 pb-3" },
+                h(UserPrompt, { part: { type: "user", id: "prompt", text: prompt } }),
+              ),
+            )
+          : null,
+      ),
     ),
     root,
   );
@@ -472,11 +689,8 @@ export function renderInlineCard(
       { class: "@container" },
       h(
         "article",
-        { class: CARD, "data-scroller": "" },
-        turnView("h1", detail, callbacks, options, {
-          banner: banner(callbacks, options),
-          outline: null,
-        }),
+        { class: INLINE_CARD_ROOT, "aria-labelledby": `title-${detail.sessionID}` },
+        h(InlineCard, { key: detail.sessionID, detail, callbacks, options }),
       ),
     ),
     root,

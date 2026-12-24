@@ -80,8 +80,9 @@ async function runSession({ logLevel, breakStderr = false } = {}) {
       send({ method: "notifications/initialized" });
       send({ id: 2, method: "tools/list", params: {} });
       send({ id: 3, method: "resources/read", params: { uri: "ui://opencode/card.html" } });
+      send({ id: 4, method: "resources/read", params: { uri: "ui://opencode/pane.html" } });
     }
-    if (!deadline && results.has(2) && results.has(3)) {
+    if (!deadline && results.has(2) && results.has(3) && results.has(4)) {
       child.stdin.end();
       deadline = setTimeout(kill, SHUTDOWN_TIMEOUT_MS);
     }
@@ -95,7 +96,10 @@ async function runSession({ logLevel, breakStderr = false } = {}) {
     { code: 0, signal: null },
     `Server did not exit cleanly (log level ${logLevel ?? "default"}, stderr ${breakStderr ? "closed" : "open"}):\n${await stderr}`,
   );
-  assert.ok(results.has(2) && results.has(3), "Server exited before it answered every request");
+  assert.ok(
+    results.has(2) && results.has(3) && results.has(4),
+    "Server exited before it answered every request",
+  );
   return { results, stderr: await stderr };
 }
 
@@ -137,6 +141,18 @@ assert.equal(card?.uri, "ui://opencode/card.html", "Missing ui://opencode/card.h
 assert.equal(card.mimeType, "text/html;profile=mcp-app");
 assert.ok((card.text?.length ?? 0) > 1000, "ui://opencode/card.html is empty or truncated");
 assert.ok(card._meta?.ui?.permissions?.clipboardWrite, "Missing clipboardWrite permission");
+assert.equal(card._meta?.ui?.prefersBorder, true, "Inline card must request prefersBorder: true");
+assert.equal(
+  card._meta?.["com.google.antigravity/ui"]?.scrollable,
+  false,
+  "Inline card must disable internal 800px scrolling",
+);
+
+const pane = results.get(4).contents?.[0];
+assert.equal(pane?.uri, "ui://opencode/pane.html", "Missing ui://opencode/pane.html resource");
+assert.equal(pane.mimeType, "text/html;profile=mcp-app");
+assert.equal(pane.text, card.text, "Side pane resource must serve the same UI document");
+assert.equal(pane._meta?.ui?.prefersBorder, false, "Side pane must request prefersBorder: false");
 
 assertLogRecords(stderr);
 const silent = await runSession({ logLevel: "none" });

@@ -27,6 +27,7 @@ import {
   MAX_SESSION_ERROR_CHARS,
   MAX_TOOL_SUMMARY_CHARS,
   MAX_USER_PART_CHARS,
+  PANE_URI,
   ROOT_CONVERSATION_META_KEY,
   ROOT_CONVERSATION_METADATA_KEY,
 } from "../src/shared/constants.js";
@@ -100,15 +101,38 @@ describe("MCP server", () => {
     }
   });
 
-  it("serves the app card and asks for clipboard access", async () => {
-    const _meta = { ui: { permissions: { clipboardWrite: {} } } };
+  it("serves separate card and side-pane resources with surface-specific host metadata", async () => {
+    const cardMeta = {
+      ui: { permissions: { clipboardWrite: {} }, prefersBorder: true },
+      "com.google.antigravity/ui": { scrollable: false },
+    };
+    const paneMeta = {
+      ui: { permissions: { clipboardWrite: {} }, prefersBorder: false },
+    };
 
     const { resources } = await client.listResources();
-    const { contents } = await client.readResource({ uri: APP_URI });
+    const card = await client.readResource({ uri: APP_URI });
+    const pane = await client.readResource({ uri: PANE_URI });
 
-    expect(resources).toMatchObject([{ uri: APP_URI, _meta }]);
-    expect(contents).toEqual([
-      { uri: APP_URI, mimeType: APP_MIME_TYPE, text: "<!doctype html><title>card</title>", _meta },
+    expect(resources).toMatchObject([
+      { uri: APP_URI, _meta: cardMeta },
+      { uri: PANE_URI, _meta: paneMeta },
+    ]);
+    expect(card.contents).toEqual([
+      {
+        uri: APP_URI,
+        mimeType: APP_MIME_TYPE,
+        text: "<!doctype html><title>card</title>",
+        _meta: cardMeta,
+      },
+    ]);
+    expect(pane.contents).toEqual([
+      {
+        uri: PANE_URI,
+        mimeType: APP_MIME_TYPE,
+        text: "<!doctype html><title>card</title>",
+        _meta: paneMeta,
+      },
     ]);
   });
 

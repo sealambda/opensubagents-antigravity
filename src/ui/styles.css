@@ -65,8 +65,9 @@
     color-scheme: dark;
   }
 
-  html,
-  body {
+  /* Keep overscroll bounce off only in the full-height side pane; inline cards must chain wheel scroll to the chat. */
+  :root[data-surface="side_pane"],
+  :root[data-surface="side_pane"] body {
     overscroll-behavior: none;
   }
 
@@ -117,6 +118,15 @@
 @media (forced-colors: active) {
   [data-alert] {
     border-inline-start: 3px solid CanvasText;
+  }
+
+  [data-dashboard],
+  [data-prompt] {
+    border: 1px solid CanvasText;
+  }
+
+  [data-card-header] {
+    border-block-end: 1px solid CanvasText;
   }
 
   [aria-current="true"] {

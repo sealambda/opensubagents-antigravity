@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 import type { AppEventMap } from "@modelcontextprotocol/ext-apps";
-import { MAX_WAIT_MS, UI_POLL_RETRY_BASE_MS, UI_POLL_RETRY_MAX_MS } from "../shared/constants.js";
+import {
+  AUX_PANE_TITLE,
+  MAX_WAIT_MS,
+  UI_POLL_RETRY_BASE_MS,
+  UI_POLL_RETRY_MAX_MS,
+} from "../shared/constants.js";
 import {
   type CancelOutcome,
   CancelOutputSchema,
@@ -124,8 +129,9 @@ export function createAppController(
   let autoSelected = false;
   let turnsOpen = false;
   let raw = false;
-  /** The prompt of the `start` call that opened this card, and the turn it opened. */
+  /** The prompt and optional title of the `start` call that opened this card, and the turn it opened. */
   let prompt: string | null = null;
+  let promptTitle: string | null = null;
   let promptMessageID: string | null = null;
 
   let selectedSessionID: string | null = null;
@@ -288,6 +294,14 @@ export function createAppController(
   }
 
   function draw(focusKey: string | undefined): void {
+    document.documentElement.dataset["surface"] = mode;
+    const activeTitle =
+      selectedDetail !== null
+        ? cleanSessionTitle(selectedDetail.title) || selectedDetail.sessionID
+        : promptTitle
+          ? cleanSessionTitle(promptTitle)
+          : "";
+    document.title = activeTitle ? `${activeTitle} | ${AUX_PANE_TITLE}` : AUX_PANE_TITLE;
     const bannerError = actionError ?? detailError ?? listError;
     const options: RenderOptions = {
       marks: marks[theme],
@@ -309,6 +323,7 @@ export function createAppController(
       raw,
       prompt:
         selectedDetail === null || selectedDetail.messageID === promptMessageID ? prompt : null,
+      promptTitle,
     };
     if (mode === "side_pane") {
       const held = new Set<string>();
@@ -1261,6 +1276,7 @@ export function createAppController(
       startedAsInlineCard = true;
       // Shown at once, before the server has a turn to report it in.
       prompt = typeof args["prompt"] === "string" ? args["prompt"] : null;
+      promptTitle = typeof args["title"] === "string" ? args["title"].trim() || null : null;
       placeholder = "Starting OpenCode subagent…";
       render();
       return;

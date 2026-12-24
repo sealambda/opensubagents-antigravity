@@ -23,6 +23,7 @@ export const SENT_AT_METADATA_KEY = "sentAt";
 export const PROMPT_HASH_METADATA_KEY = "promptHash";
 
 export const APP_URI = "ui://opencode/card.html";
+export const PANE_URI = "ui://opencode/pane.html";
 export const APP_MIME_TYPE = "text/html;profile=mcp-app";
 export const AUX_PANE_TITLE = "OpenSubagents";
 export const OPENCODE_URL = "https://opencode.ai";

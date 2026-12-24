@@ -24,6 +24,7 @@ import {
   MAX_CALL_TOOL_RESULT_BYTES,
   MAX_RESULT_BYTES,
   MAX_TOOL_SUMMARY_CHARS,
+  PANE_URI,
   ROOT_CONVERSATION_META_KEY,
   SERVER_NAME,
   SERVER_VERSION,
@@ -509,26 +510,25 @@ export function createMcpServer(
   };
 
   // Hosts read this from the content item and fall back to the listing, so both carry it.
-  const resourceMeta = { ui: { permissions: { clipboardWrite: {} } } };
-  registerAppResource(
-    server,
-    "OpenCode subagent card",
-    APP_URI,
-    { _meta: resourceMeta },
-    async () => {
-      const htmlPath = appHtmlPath ?? path.resolve(import.meta.dirname, "app.html");
-      return {
-        contents: [
-          {
-            uri: APP_URI,
-            mimeType: APP_MIME_TYPE,
-            text: await readFile(htmlPath, "utf8"),
-            _meta: resourceMeta,
-          },
-        ],
-      };
-    },
-  );
+  // Inline cards ask the host for a single outer frame and grow in the chat flow; the side pane
+  // fills its container without an extra frame.
+  const cardResourceMeta = {
+    ui: { permissions: { clipboardWrite: {} }, prefersBorder: true },
+    "com.google.antigravity/ui": { scrollable: false },
+  };
+  const paneResourceMeta = {
+    ui: { permissions: { clipboardWrite: {} }, prefersBorder: false },
+  };
+  const readAppHtml = () =>
+    readFile(appHtmlPath ?? path.resolve(import.meta.dirname, "app.html"), "utf8");
+  for (const [name, uri, meta] of [
+    ["OpenCode subagent card", APP_URI, cardResourceMeta],
+    ["OpenCode subagents pane", PANE_URI, paneResourceMeta],
+  ] as const) {
+    registerAppResource(server, name, uri, { _meta: meta }, async () => ({
+      contents: [{ uri, mimeType: APP_MIME_TYPE, text: await readAppHtml(), _meta: meta }],
+    }));
+  }
 
   registerAppTool(
     server,
@@ -561,7 +561,7 @@ export function createMcpServer(
       inputSchema: StatusInputSchema,
       annotations: { readOnlyHint: true },
       _meta: {
-        ui: { resourceUri: APP_URI },
+        ui: { resourceUri: PANE_URI },
         "com.google.antigravity/ui": {
           entrypoints: [{ type: "aux_pane", title: AUX_PANE_TITLE }],
         },

@@ -579,16 +579,22 @@ describe("colour contrast of the fallback theme", () => {
 describe("markdown", () => {
   function markdown(source: string, calls: CallbackCall[] = []): HTMLElement {
     const root = newRoot();
-    renderInlineCard(root, turn({ parts: [textPart(source)] }), recordingCallbacks(calls));
-    const region = root.querySelector<HTMLElement>('[aria-label="Transcript"]');
-    if (!region) throw new Error("No transcript was rendered");
+    renderInlineCard(
+      root,
+      turn({ state: "succeeded", parts: [textPart(source)] }),
+      recordingCallbacks(calls),
+    );
+    const region = root.querySelector<HTMLElement>('[aria-label="Result"]');
+    if (!region) throw new Error("No result was rendered");
     return region;
   }
 
   const headings = (root: ParentNode) =>
-    [...root.querySelectorAll('[aria-label="Transcript"] :is(h1,h2,h3,h4,h5,h6)')].map(
-      (heading) => heading.tagName,
-    );
+    [
+      ...root.querySelectorAll(
+        '[aria-label="Result"] :is(h1,h2,h3,h4,h5,h6), [aria-label="Transcript"] :is(h1,h2,h3,h4,h5,h6)',
+      ),
+    ].map((heading) => heading.tagName);
 
   it("shifts headings below the card's own", () => {
     const region = markdown("# one\n\n## two\n\n### three\n\n#### four\n\n###### six");
@@ -602,7 +608,7 @@ describe("markdown", () => {
   ])("starts the headings of the %s one level under the title", (view, levels) => {
     const root = newRoot();
     // Prose that opens at `##` must not skip a level either.
-    const detail = turn({ parts: [textPart("## one\n\n> ### two")] });
+    const detail = turn({ state: "succeeded", parts: [textPart("## one\n\n> ### two")] });
     if (view === "inline card") renderInlineCard(root, detail);
     else {
       const rail = {
@@ -720,27 +726,32 @@ describe("markdown", () => {
 describe("raw markdown", () => {
   const SOURCE = "# Title\n\nbody **bold**";
 
-  function card(raw = false, parts: TurnPart[] = [textPart(SOURCE)]) {
+  function card(
+    raw = false,
+    parts: TurnPart[] = [textPart(SOURCE)],
+    state: StatusDetailOutput["state"] = "succeeded",
+  ) {
     const root = newRoot();
     const calls: CallbackCall[] = [];
-    renderInlineCard(root, turn({ parts }), recordingCallbacks(calls), { raw });
+    renderInlineCard(root, turn({ state, parts }), recordingCallbacks(calls), { raw });
     const announced = () => calls.filter((c) => c.name === "onAnnounce").map((c) => c.args);
     return { root, calls, announced };
   }
 
-  const transcript = (root: ParentNode) => root.querySelector('[aria-label="Transcript"]');
+  const output = (root: ParentNode) =>
+    root.querySelector('[aria-label="Result"], [aria-label="Latest activity"]');
 
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
   it("shows the rendered text, or its source in raw mode", () => {
-    expect(transcript(card().root)?.querySelector("h2")?.textContent).toBe("Title");
+    expect(output(card().root)?.querySelector("h2")?.textContent).toBe("Title");
 
     const { root } = card(true);
 
-    expect(transcript(root)?.querySelector("pre")?.textContent).toBe(SOURCE);
-    expect(transcript(root)?.querySelector("h2")).toBeNull();
+    expect(output(root)?.querySelector("pre")?.textContent).toBe(SOURCE);
+    expect(output(root)?.querySelector("h2")).toBeNull();
   });
 
   it("offers one raw toggle for the turn, in the overflow menu", () => {
@@ -773,6 +784,14 @@ describe("raw markdown", () => {
     expect(announced()).toEqual(['["Copied markdown"]']);
   });
 
+  it("keeps Stop in the header while running and moves Copy into the overflow menu", () => {
+    const { root } = card(false, [textPart(SOURCE)], "running");
+
+    expect(buttons(root, "Stop")).toHaveLength(1);
+    expect(buttons(root, /^Copy$/)).toHaveLength(0);
+    expect(buttons(root, "Copy markdown")).toHaveLength(1);
+  });
+
   it("selects the source for a manual copy when the clipboard is denied", async () => {
     vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("denied"));
     const { root, announced } = card();
@@ -800,7 +819,10 @@ describe("raw markdown", () => {
       const { root, announced } = card();
       button(root, "Copy").click();
 
-      renderInlineCard(root, turn({ sessionID: "ses_2", parts: [textPart("other")] }));
+      renderInlineCard(
+        root,
+        turn({ sessionID: "ses_2", state: "succeeded", parts: [textPart("other")] }),
+      );
       settle();
       await new Promise((resolve) => setTimeout(resolve));
 
@@ -809,21 +831,40 @@ describe("raw markdown", () => {
   );
 });
 
-describe("live updates of a card", () => {
+describe("live updates of a turn", () => {
+  const paneRail = {
+    scoped: true,
+    groups: null,
+    completedOpen: null,
+    unseen: new Set<string>(),
+  };
+
+  function renderPaneTurn(root: HTMLElement, detail: StatusDetailOutput) {
+    renderSidePane(
+      root,
+      paneRail,
+      detail,
+      {},
+      { selectedSessionID: detail.sessionID, drilledIn: true },
+    );
+  }
+
   it("keeps nodes, open disclosures and never wipes the view", () => {
     const root = newRoot();
     const first = turn({
       parts: [textPart("first"), toolPart({ input: "in" })],
       diffs: [{ file: "a.ts", status: "modified", additions: 1, deletions: 0, patch: "+a" }],
     });
-    renderInlineCard(root, first);
+    renderPaneTurn(root, first);
     const transcript = root.querySelector('[aria-label="Transcript"]');
     const prose = transcript?.firstElementChild;
-    const disclosures = [...root.querySelectorAll("details")];
+    const disclosures = [
+      ...root.querySelectorAll<HTMLDetailsElement>('[data-view="detail"] details'),
+    ];
     for (const disclosure of disclosures) disclosure.open = true;
     const wipe = vi.spyOn(root, "replaceChildren");
 
-    renderInlineCard(root, {
+    renderPaneTurn(root, {
       ...first,
       state: "succeeded",
       completedAt: 9_000,
@@ -833,14 +874,16 @@ describe("live updates of a card", () => {
     expect(wipe).not.toHaveBeenCalled();
     expect(root.querySelector('[aria-label="Transcript"]')).toBe(transcript);
     expect(transcript?.firstElementChild).toBe(prose);
-    expect([...root.querySelectorAll("details")]).toEqual(disclosures);
+    expect([...root.querySelectorAll<HTMLDetailsElement>('[data-view="detail"] details')]).toEqual(
+      disclosures,
+    );
     expect(disclosures.every((disclosure) => disclosure.open)).toBe(true);
     expect(transcript?.textContent).toContain("second");
   });
 
   it("lists parts oldest first", () => {
     const root = newRoot();
-    renderInlineCard(root, turn({ parts: [textPart("alpha"), textPart("omega", "text_2")] }));
+    renderPaneTurn(root, turn({ parts: [textPart("alpha"), textPart("omega", "text_2")] }));
     const text = root.querySelector('[aria-label="Transcript"]')?.textContent ?? "";
 
     expect(text.indexOf("alpha")).toBeGreaterThanOrEqual(0);
@@ -863,7 +906,7 @@ describe("live updates of a card", () => {
   it("follows new output until the reader scrolls up", async () => {
     const root = newRoot();
     const parts = [textPart("one")];
-    renderInlineCard(root, turn({ parts }));
+    renderPaneTurn(root, turn({ parts }));
     await painted();
     const { box, list } = scrollers(root);
     // Clamps like a browser: no further than the last full view.
@@ -881,13 +924,13 @@ describe("live updates of a card", () => {
     });
     const end = box.scrollHeight - box.clientHeight;
     box.scrollTop = end - 20;
-    renderInlineCard(root, turn({ parts: [...parts, textPart("two", "text_2")] }));
+    renderPaneTurn(root, turn({ parts: [...parts, textPart("two", "text_2")] }));
     expect(box.scrollTop).toBe(end);
 
     box.scrollTop = 20;
     box.dispatchEvent(new Event("scroll"));
     await vi.waitFor(() => expect(buttons(root, "Jump to latest")).toHaveLength(1));
-    renderInlineCard(root, turn({ parts: [...parts, textPart("three", "text_3")] }));
+    renderPaneTurn(root, turn({ parts: [...parts, textPart("three", "text_3")] }));
     expect(box.scrollTop).toBe(20);
 
     button(root, "Jump to latest").click();
@@ -896,11 +939,51 @@ describe("live updates of a card", () => {
     expect(document.activeElement).toBe(list);
   });
 
+  it("jumps to the end of the transcript, not past the changed-files tray", async () => {
+    const root = newRoot();
+    const parts = [textPart("one")];
+    renderPaneTurn(
+      root,
+      turn({
+        parts,
+        diffs: [{ file: "a.ts", status: "modified", additions: 1, deletions: 0, patch: "+a" }],
+      }),
+    );
+    await painted();
+    const { box, list } = scrollers(root);
+    let offset = 0;
+    Object.defineProperties(box, {
+      scrollHeight: { value: 900, configurable: true },
+      clientHeight: { value: 100, configurable: true },
+      scrollTop: {
+        get: () => offset,
+        set: (next: number) => {
+          offset = Math.max(0, Math.min(next, box.scrollHeight - box.clientHeight));
+        },
+        configurable: true,
+      },
+    });
+    vi.spyOn(box, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 400, 100));
+    // Transcript occupies y = 100..450 in scroll coordinates (changed files sit below at 450..900).
+    vi.spyOn(list, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 100 - offset, 400, 350),
+    );
+
+    box.scrollTop = 0;
+    box.dispatchEvent(new Event("scroll"));
+    await vi.waitFor(() => expect(buttons(root, "Jump to latest")).toHaveLength(1));
+
+    button(root, "Jump to latest").click();
+    await vi.waitFor(() => expect(buttons(root, "Jump to latest")).toHaveLength(0));
+    // Lands at transcript bottom (450 - 100 = 350), not document bottom (900 - 100 = 800).
+    expect(box.scrollTop).toBe(350);
+  });
+
   it("opens a long turn at its top", () => {
     const root = newRoot();
     const scroll = vi.spyOn(Element.prototype, "scrollTop", "set");
 
-    renderInlineCard(root, turn({ parts: [textPart("one")] }));
+    renderPaneTurn(root, turn({ parts: [textPart("one")] }));
 
     expect(scroll).not.toHaveBeenCalled();
     scroll.mockRestore();
@@ -909,7 +992,7 @@ describe("live updates of a card", () => {
   it.each(["summary", "button"])("never scrolls a focused %s out of view", async (selector) => {
     const root = newRoot();
     const parts = [textPart("one"), toolPart({ clipped: true })];
-    renderInlineCard(root, turn({ parts }));
+    renderPaneTurn(root, turn({ parts }));
     const { box, list } = scrollers(root);
     const control = list.querySelector<HTMLElement>(selector);
     if (!control) throw new Error(`No ${selector} in the transcript`);
@@ -921,21 +1004,21 @@ describe("live updates of a card", () => {
     box.scrollTop = 400;
     control.focus();
 
-    renderInlineCard(root, turn({ parts: [...parts, textPart("two", "text_2")] }));
+    renderPaneTurn(root, turn({ parts: [...parts, textPart("two", "text_2")] }));
 
     expect(box.scrollTop).toBe(400);
     expect(document.activeElement).toBe(control);
     await vi.waitFor(() => expect(buttons(root, "Jump to latest")).toHaveLength(1));
 
     button(root, "Jump to latest").click();
-    expect(box.scrollTop).toBe(700);
+    expect(box.scrollTop).toBe(600);
     expect(document.activeElement).toBe(list);
   });
 
   it("stays put when what the reader opened grew the transcript", async () => {
     const root = newRoot();
     const parts = [toolPart({ output: "long" })];
-    renderInlineCard(root, turn({ parts }));
+    renderPaneTurn(root, turn({ parts }));
     const { box } = scrollers(root);
     // Opening a tool call makes the content taller without any scroll event.
     Object.defineProperties(box, {
@@ -944,10 +1027,18 @@ describe("live updates of a card", () => {
     });
     box.scrollTop = 20;
 
-    renderInlineCard(root, turn({ parts: [...parts, textPart("two", "text_2")] }));
+    renderPaneTurn(root, turn({ parts: [...parts, textPart("two", "text_2")] }));
 
     expect(box.scrollTop).toBe(20);
     await vi.waitFor(() => expect(buttons(root, "Jump to latest")).toHaveLength(1));
+  });
+
+  it("never renders Jump to latest or a nested data-scroller in an inline card", () => {
+    const root = newRoot();
+    renderInlineCard(root, turn({ parts: [textPart("one"), textPart("two", "text_2")] }));
+
+    expect(root.querySelector("[data-scroller]")).toBeNull();
+    expect(buttons(root, "Jump to latest")).toHaveLength(0);
   });
 });
 
@@ -958,17 +1049,103 @@ describe("card contents", () => {
     return root;
   };
 
-  it("titles the turn under a labelled section with its top status dashboard", () => {
+  const paneRail = {
+    scoped: true,
+    groups: null,
+    completedOpen: null,
+    unseen: new Set<string>(),
+  };
+
+  const renderPane = (overrides: Partial<StatusDetailOutput>) => {
+    const root = newRoot();
+    const detail = turn(overrides);
+    renderSidePane(
+      root,
+      paneRail,
+      detail,
+      {},
+      { selectedSessionID: detail.sessionID, drilledIn: true },
+    );
+    return root;
+  };
+
+  it("titles the inline card under a labelled article with a compact status header band", () => {
     const root = render({ model: "anthropic/claude#high", state: "needs_input" });
+    const article = root.querySelector("article");
+    const header = root.querySelector("[data-card-header]");
     const heading = root.querySelector("h1");
-    const dashboard = root.querySelector('[aria-label="Subagent status"]');
+    const status = root.querySelector('[aria-label="Subagent status"]');
 
     expect(heading?.textContent).toBe("Audit the parser");
-    expect(root.querySelector("section")?.getAttribute("aria-labelledby")).toBe(heading?.id);
+    expect(article?.getAttribute("aria-labelledby")).toBe(heading?.id);
     expect(root.querySelectorAll("h1")).toHaveLength(1);
-    expect(dashboard).not.toBeNull();
-    for (const text of ["Needs input", "anthropic", "claude", "high", "$0.04", "Usage & session"]) {
+    expect(header).not.toBeNull();
+    expect(status).not.toBeNull();
+    for (const text of ["Needs input", "claude (high)", "$0.04", "Prompt & usage"]) {
       expect(root.textContent).toContain(text);
+    }
+  });
+
+  it("collapses Activity, changed files, and Prompt & usage by default in an inline card", () => {
+    const root = render({
+      state: "succeeded",
+      parts: [
+        { type: "user", id: "u1", text: "Fix the bug" },
+        toolPart({ id: "t1", name: "read" }),
+        toolPart({ id: "t2", name: "edit", status: "error" }),
+        textPart("Final answer\n".repeat(12)),
+      ],
+      diffs: [{ file: "a.ts", status: "modified", additions: 3, deletions: 1, patch: "+a" }],
+    });
+    const disclosures = [
+      ...root.querySelectorAll<HTMLElement>(
+        'summary[data-focus="activity"], summary[data-focus="changes"], summary[data-focus="prompt-usage"]',
+      ),
+    ].map((summary) => summary.parentElement as HTMLDetailsElement);
+
+    expect(disclosures).toHaveLength(3);
+    expect(disclosures.every((node) => !node.open)).toBe(true);
+    expect(root.textContent).toContain("Activity");
+    expect(root.textContent).toContain("2 steps, 1 failed");
+    expect(root.textContent).toContain("1 file changed");
+    expect(root.textContent).toContain("Prompt & usage");
+    expect(buttons(root, "Show full result")).toHaveLength(1);
+    expect(root.querySelector('[aria-label="Result"]')?.textContent).toContain("Final answer");
+  });
+
+  it("shows only the last 3 activity rows while running inline and expands full trace on demand", async () => {
+    const root = render({
+      state: "running",
+      parts: [
+        toolPart({ id: "t1", name: "bash", summary: "step one" }),
+        toolPart({ id: "t2", name: "bash", summary: "step two" }),
+        toolPart({ id: "t3", name: "bash", summary: "step three" }),
+        toolPart({ id: "t4", name: "bash", summary: "step four" }),
+      ],
+    });
+    const tail = root.querySelector('[aria-label="Latest activity"]');
+
+    expect(tail?.textContent).not.toContain("step one");
+    expect(tail?.textContent).toContain("step two");
+    expect(tail?.textContent).toContain("step three");
+    expect(tail?.textContent).toContain("step four");
+
+    const activity = root.querySelector<HTMLDetailsElement>('summary[data-focus="activity"]')
+      ?.parentElement as HTMLDetailsElement;
+    activity.open = true;
+    activity.dispatchEvent(new Event("toggle"));
+
+    await vi.waitFor(() =>
+      expect(root.querySelector('[aria-label="Transcript"]')?.textContent).toContain("step one"),
+    );
+    expect(root.querySelector('[aria-label="Latest activity"]')).toBeNull();
+  });
+
+  it("keeps the overflow menu last in header actions so controls never shift past it", () => {
+    for (const state of ["running", "succeeded"] as const) {
+      const root = render({ state, parts: [textPart("done")] });
+      const menu = root.querySelector('[data-focus="menu:turn"]')?.closest("details");
+      expect(menu?.parentElement?.lastElementChild).toBe(menu);
     }
   });
 
@@ -998,8 +1175,8 @@ describe("card contents", () => {
     expect(root.querySelector("[data-alert]")?.textContent).toBe("HTTP 500 Request failed.");
   });
 
-  it("measures the dashboard by itself and names the session total on a section", () => {
-    const dashboard = render({}).querySelector("[data-dashboard]");
+  it("measures the side-pane dashboard by itself and names the session total on a section", () => {
+    const dashboard = renderPane({}).querySelector("[data-dashboard]");
 
     expect(dashboard?.classList.contains("@container")).toBe(true);
     expect(dashboard?.querySelector('section[aria-label="Session total"] > dl')).not.toBeNull();
@@ -1010,12 +1187,12 @@ describe("card contents", () => {
     vi.useFakeTimers({ now: 200_000 });
     onTestFinished(() => void vi.useRealTimers());
 
-    const state = render({ queued: true }).querySelector("h1 + div");
+    const state = renderPane({ queued: true }).querySelector("h2 + div");
 
     expect(state?.textContent).toBe("●Running, Queued, No output for 3m");
   });
 
-  describe("top status dashboard", () => {
+  describe("top status dashboard (side pane)", () => {
     const kpis = (root: HTMLElement) =>
       root.querySelector("[data-dashboard] > dl")?.textContent ?? "";
     const breakdown = (root: HTMLElement) =>
@@ -1029,7 +1206,7 @@ describe("card contents", () => {
         cacheRead: 0,
         cacheWrite: 0,
       };
-      const root = render({ model: "anthropic/claude#high", tokens });
+      const root = renderPane({ model: "anthropic/claude#high", tokens });
       const text = kpis(root);
 
       expect(text).toContain("Provideranthropic");
@@ -1040,7 +1217,7 @@ describe("card contents", () => {
     });
 
     it("leaves an unreported cost to the usage breakdown", () => {
-      const root = render({ cost: 0 });
+      const root = renderPane({ cost: 0 });
 
       expect(kpis(root)).toContain("ModelDefault");
       expect(kpis(root)).toContain("Tokens10");
@@ -1050,7 +1227,7 @@ describe("card contents", () => {
     });
 
     it("opens the session totals from Usage & session inside the top dashboard", () => {
-      const root = render({});
+      const root = renderPane({});
       const usage = root.querySelector<HTMLDetailsElement>("[data-dashboard] details");
 
       expect(usage?.open).toBe(false);
@@ -1070,7 +1247,7 @@ describe("card contents", () => {
     });
 
     it("places the status dashboard above the prompt and transcript", () => {
-      const root = render({
+      const root = renderPane({
         parts: [
           { type: "user", id: "u1", text: "Fix the race" },
           { type: "text", id: "t1", text: "Done." },
@@ -1105,10 +1282,10 @@ describe("card contents", () => {
     ["interrupted", "■", "Stopped"],
   ] as const)("says %s in a shape and a word", (state, glyph, word) => {
     const root = render({ state });
-    const header = root.querySelector("header");
+    const status = root.querySelector('[aria-label="Subagent status"]');
 
-    expect(header?.querySelector('[aria-hidden="true"]')?.textContent).toBe(glyph);
-    expect(header?.textContent).toContain(word);
+    expect(status?.querySelector('[aria-hidden="true"]')?.textContent).toBe(glyph);
+    expect(status?.textContent).toContain(word);
   });
 
   it.each([
@@ -1200,7 +1377,7 @@ describe("card contents", () => {
         }),
       ],
     });
-    const row = root.querySelector('[aria-label="Transcript"] details');
+    const row = root.querySelector('[aria-label="Latest activity"] details');
 
     expect(row?.textContent).not.toContain("patched");
     expect(row?.querySelector("ins, del, button")).toBeNull();
@@ -1344,14 +1521,14 @@ describe("turn layout", () => {
         textPart("working"),
       ],
     });
-    const stream = root.querySelector('[aria-label="Transcript"]');
+    const stream = root.querySelector('[aria-label="Latest activity"]');
 
     expect(prompts(root).map((node) => node.textContent)).toEqual([
-      "You**first** <b>x</b>",
       "Queued follow-upand then",
+      "Prompt**first** <b>x</b>",
     ]);
     expect(root.querySelector("b, strong")).toBeNull();
-    expect(stream?.lastElementChild).toBe(prompts(root)[1]);
+    expect(stream?.lastElementChild).toBe(prompts(root)[0]);
   });
 
   it.each([
@@ -1527,7 +1704,7 @@ describe("turn layout", () => {
     expect(root.textContent).not.toMatch(/[·—]/);
 
     // Secondary inline/row controls use ghost styling (no resting border box).
-    for (const label of ["Show full prompt", "Open", "Copy"]) {
+    for (const label of ["Show full prompt", "Open", "Copy markdown"]) {
       expect(button(root, label).classList.contains("border")).toBe(false);
     }
     const more = root.querySelector<HTMLElement>('[data-focus="menu:turn"]');
@@ -1609,7 +1786,7 @@ describe("turn layout", () => {
       parts: [textPart("partial")],
     });
     const alert = root.querySelector("[data-alert]");
-    const stream = root.querySelector('[aria-label="Transcript"]');
+    const stream = root.querySelector('[aria-label="Result"]');
 
     expect(alert?.textContent).toBe("HTTP 401 Invalid key");
     expect(alert?.compareDocumentPosition(stream as Node)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
@@ -1931,23 +2108,31 @@ describe("app controller", () => {
     expect(live.status.textContent).toBe("");
   });
 
-  it("shows the prompt at once, and once the server sends it back", async () => {
+  it("shows the prompt and optional title at once without remounting the card on load", async () => {
     const host = liveTurn();
     openedBy(host, "start");
     start(host);
     const shown = () => [...root.querySelectorAll("[data-prompt]")].map((node) => node.textContent);
 
-    host.emit("toolinput", { arguments: { prompt: "## Audit the `parser`" } });
-    expect(root.querySelector("h1")?.textContent).toBe("Audit the parser");
-    expect(shown()).toEqual(["You## Audit the `parser`"]);
+    host.emit("toolinput", {
+      arguments: { prompt: "## Audit the `parser`", title: "Audit parser safety" },
+    });
+    const article = root.querySelector("article");
+    expect(root.querySelector("h1")?.textContent).toBe("Audit parser safety");
+    expect(document.documentElement.dataset["surface"]).toBe("inline");
+    expect(document.title).toBe("Audit parser safety | OpenSubagents");
+    expect(shown()).toEqual(["Prompt## Audit the `parser`"]);
 
     host.emit("toolresult", ok({ sessionID: "ses_1", messageID: "msg_1" }));
     await advance(0);
-    expect(shown()).toEqual(["You## Audit the `parser`"]);
+    expect(root.querySelector("article")).toBe(article);
+    expect(shown()).toEqual(["Prompt## Audit the `parser`"]);
 
     host.become({ parts: [{ type: "user", id: "msg_1", text: "Audit the parser, please" }] });
     await advance(MAX_WAIT_MS);
-    expect(shown()).toEqual(["YouAudit the parser, please"]);
+    expect(root.querySelector("article")).toBe(article);
+    expect(document.title).toBe("Audit the parser | OpenSubagents");
+    expect(shown()).toEqual(["PromptAudit the parser, please"]);
   });
 
   it("ticks the elapsed time only while following", async () => {
@@ -2439,7 +2624,7 @@ describe("app controller", () => {
       await advance(0);
 
       expect(root.textContent).toContain("it did run");
-      expect(root.querySelector('[aria-label="Transcript"]')?.textContent).toContain("edit");
+      expect(root.textContent).toContain("1 step");
       expect(root.querySelector('[aria-label="Modified files"]')?.textContent).toContain("a.ts");
       expect(live.status.textContent).not.toBe("Queued turn cancelled");
     });
@@ -3530,7 +3715,7 @@ describe("app controller", () => {
         );
         await advance(MAX_WAIT_MS);
 
-        expect(root.querySelector('[aria-label="Transcript"]')?.textContent).toContain(
+        expect(root.querySelector('[aria-label="Latest activity"]')?.textContent).toContain(
           "start and the end",
         );
         expect(root.textContent).toContain("Full output loaded.");
@@ -3579,7 +3764,7 @@ describe("app controller", () => {
       );
       await advance(0);
 
-      expect(root.querySelector('[aria-label="Transcript"]')?.textContent).toContain(
+      expect(root.querySelector('[aria-label="Latest activity"]')?.textContent).toContain(
         "start and the end",
       );
       expect(root.textContent).not.toContain("UnknownToolError");
@@ -3681,7 +3866,7 @@ describe("app controller", () => {
         button(root, "Load full output").focus();
         button(root, "Load full output").click();
         const usage = [...root.querySelectorAll("summary")].find(
-          (s) => s.textContent === "Usage & session›",
+          (s) => s.dataset["focus"] === "prompt-usage",
         );
         if (away) usage?.focus();
 
@@ -3690,7 +3875,7 @@ describe("app controller", () => {
 
         expect(live.status.textContent).toBe(away ? "Full output loaded." : "");
         expect(document.activeElement?.textContent).toBe(
-          away ? "Usage & session›" : "Full output loaded.",
+          away ? usage?.textContent : "Full output loaded.",
         );
       },
     );
@@ -3769,7 +3954,7 @@ describe("app controller", () => {
         }),
       );
       await followTurn(host);
-      const row = root.querySelector('[aria-label="Transcript"] details');
+      const row = root.querySelector('[aria-label="Latest activity"] details');
 
       const load = button(root, "Load full output");
       load.focus();
@@ -3781,7 +3966,7 @@ describe("app controller", () => {
         messageID: "msg_1",
         toolID: "tool_1",
       });
-      expect(root.querySelector('[aria-label="Transcript"] details')).toBe(row);
+      expect(root.querySelector('[aria-label="Latest activity"] details')).toBe(row);
       expect(row?.textContent).toContain("start and the end");
       expect(buttons(root, "Load full output")).toHaveLength(0);
       expect(document.activeElement?.textContent).toBe("Full output loaded.");
