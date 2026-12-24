@@ -30,6 +30,8 @@ const EVENT_NAMES = [
   "service.connect_failed",
   "events.dropped",
   "location.not_found",
+  "session.archive_failed",
+  "session.scan_truncated",
   "tool.completed",
   "tool.interrupted",
   "tool.failed",

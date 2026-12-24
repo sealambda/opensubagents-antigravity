@@ -578,6 +578,7 @@ class StubOpenCode {
   private readonly server: Server;
   /** Sessions the API was asked to create, which it serves by ID from then on. */
   private readonly created = new Map<unknown, Record<string, unknown>>();
+  private cursorRootOnly = false;
 
   constructor() {
     this.server = createServer((request, response) => {
@@ -649,8 +650,15 @@ class StubOpenCode {
     if (id === "active") return { body: { data: this.active } };
     if (id === undefined && method === "GET") {
       const start = Number(query.get("cursor") ?? 0);
-      const end = start + Number(query.get("limit"));
-      return { body: { data: this.sessions.slice(start, end), cursor: { next: String(end) } } };
+      const limit = Number(query.get("limit"));
+      const rootOnly = query.get("parentID") === "null" || (start > 0 && this.cursorRootOnly);
+      if (start === 0) this.cursorRootOnly = query.get("parentID") === "null";
+      const pool = rootOnly
+        ? this.sessions.filter((session) => session["parentID"] === undefined)
+        : this.sessions;
+      const page = pool.slice(start, start + limit);
+      const next = start + limit < pool.length ? String(start + limit) : undefined;
+      return { body: { data: page, cursor: next === undefined ? {} : { next } } };
     }
     if (id === undefined) {
       const info = { ...sessionInfo("ses_new"), ...(body as object) };
@@ -658,9 +666,15 @@ class StubOpenCode {
       return { body: { data: info } };
     }
     if (sub === undefined) {
+      if (method === "PATCH") {
+        const error = this.errors["update"];
+        if (error) return error;
+      }
       const found = this.sessions.find((session) => session["id"] === id) ?? this.created.get(id);
       const missing = { _tag: "SessionNotFoundError", sessionID: id, message: "not found" };
-      return found ? { body: { data: found } } : { status: 404, body: missing };
+      if (!found) return { status: 404, body: missing };
+      if (method === "PATCH") return {};
+      return { body: { data: found } };
     }
     const error = this.errors[sub];
     if (error) return error;
@@ -1301,6 +1315,37 @@ describe("OpenCodeGatewayLive", () => {
     const sessions = await use((gateway) => gateway.listSessions(20, "conv_a"));
 
     expect(sessions).toMatchObject([{ state: "running", activityAt: 8 }]);
+  });
+
+  it("archives a session with PATCH and maps missing sessions to SessionNotFoundError", async () => {
+    stub.sessions = [sessionInfo("ses_1")];
+
+    await use((gateway) => gateway.archiveSession("ses_1"));
+    const missing = await use((gateway) => Effect.flip(gateway.archiveSession("ses_missing")));
+
+    expect(stub.requests).toContainEqual(
+      expect.objectContaining({
+        method: "PATCH",
+        path: "/api/session/ses_1",
+        body: { archived: true },
+      }),
+    );
+    expect(missing._tag).toBe("SessionNotFoundError");
+  });
+
+  it("filters root sessions on page 1 so child sessions do not consume the scan budget", async () => {
+    stub.sessions = [
+      ...Array.from({ length: 1_050 }, (_, index) =>
+        sessionInfo(`ses_child_${index}`, { parentID: "ses_parent" }),
+      ),
+      inConversation("ses_root", { outcome: "succeeded", time: { created: 1, updated: 2 } }),
+    ];
+
+    const sessions = await use((gateway) => gateway.listSessions(20, "conv_a"));
+
+    expect(sessions.map((session) => session.sessionID)).toEqual(["ses_root"]);
+    const firstList = stub.requests.find((seen) => seen.path === "/api/session");
+    expect(firstList?.query.get("parentID")).toBe("null");
   });
 
   it("finds a running session beyond the pages it scans", async () => {

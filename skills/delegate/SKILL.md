@@ -16,10 +16,18 @@ and native background task wakeup.
 
 1. **Always pass an absolute `directory`.** Never assume the MCP server's
    working directory matches the active project.
-2. **Isolate parallel writers with git worktrees.** Before launching two or more
-   subagents that edit files in the same repository, create a dedicated git
-   worktree per writer and pass each worktree's absolute path as `directory`.
-   Read-only subagents may share a directory.
+2. **Isolate parallel writers in git worktrees.**
+   - Run `git worktree list` first to spot leftovers.
+   - Before launching two or more subagents that edit files in the same
+     repository, create one git worktree per writer on a named branch.
+   - Pass each worktree's absolute path as `directory`.
+   - Keep any scratch files inside the worktree. Read-only subagents can share a
+     directory.
+   - After every turn in a worktree finishes and you integrate or discard its
+     work, remove it with `git worktree remove <path>` (never `--force`).
+   - Delete the finished branch with `git branch -d` (never `-D`).
+   - If git refuses because of modified or untracked files, report the worktree
+     path to the user instead of forcing removal.
 3. **Dispatch first, then wait.**
    - Call `start` with `prompt`, `directory`, and optional `model`
      (`provider/model[#variant]`, new sessions only), `agent`, or `sessionID`
