@@ -82,8 +82,6 @@ const TOOL_IO_CHARS = 8_000;
 const PATCH_PREVIEW_CHARS = 16_000;
 const SUMMARY_CHARS = 200;
 const SUMMARY_KEYS = ["command", "filePath", "path", "pattern"];
-/** A new session's title when the prompt leaves none. */
-const FALLBACK_TITLE = "Subagent";
 /** How much of a provider's error body explains a message that says nothing by itself. */
 const ERROR_BODY_CHARS = 300;
 /** Messages that only restate that a request failed, the empty one included. */
@@ -847,12 +845,14 @@ function makeGateway(
     createSession: ({ id, directory, agent, model, title, permissions, metadata }) =>
       call(
         "session.create",
-        async ({ client }, signal) =>
-          toRawSession(
+        async ({ client }, signal) => {
+          const cleanedTitle = title === undefined ? "" : cleanSessionTitle(title);
+          return toRawSession(
             await client.session.create(
               {
                 id,
-                title: cleanSessionTitle(title) || FALLBACK_TITLE,
+                // Omit title when unset so OpenCode's native auto-title generator names the session.
+                ...(cleanedTitle === "" ? {} : { title: cleanedTitle }),
                 agent,
                 model,
                 location: { directory },
@@ -861,7 +861,8 @@ function makeGateway(
               },
               { signal },
             ),
-          ),
+          );
+        },
         "write",
       ),
 

@@ -132,7 +132,8 @@ export interface OpenCodeGatewayApi {
     readonly directory: string;
     readonly agent: string;
     readonly model: ModelSpec;
-    readonly title: string;
+    /** Omit to let OpenCode auto-generate the session title. */
+    readonly title?: string;
     readonly permissions: readonly PermissionRule[];
     readonly metadata: Readonly<Record<string, string>>;
   }) => Effect.Effect<RawSession, OpenCodeServiceError | UpstreamProtocolError>;

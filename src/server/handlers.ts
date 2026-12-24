@@ -374,7 +374,7 @@ export const startTurn = Effect.fn("startTurn")(function* (
     directory,
     agent: input.agent ?? DEFAULT_AGENT,
     model: yield* parseModelSpec(requested),
-    title: input.prompt,
+    ...(input.title === undefined ? {} : { title: input.title }),
     permissions: DEFAULT_SUBAGENT_PERMISSIONS,
     metadata: {
       [MANAGED_BY_KEY]: MANAGED_BY_VALUE,

@@ -110,5 +110,5 @@ trace to inspect provider, model, effort, live token and cost usage, or session 
 - **Below `40rem`:** Show one view at a time with master-to-detail drill-in. Provide a sticky
   unframed `‹ Sessions` back bar that restores focus to the selected row on return. Keep
   `min-h-dvh` so the side-pane brand footer stays anchored at the bottom.
-- **At `40rem` and above:** Render a full-height two-column split (`13rem` rail widening to
+- **At `40rem` and above:** Render a full-height two-column split (`14.5rem` rail widening to
   `16rem` at `@4xl:`). Give each pane its own vertical scroll column with no nested scroll traps.

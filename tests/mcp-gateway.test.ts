@@ -1630,23 +1630,38 @@ describe("OpenCodeGatewayLive", () => {
     }
   });
 
-  it.each([
-    ["## Fix **the** parser\nThen the rest", "Fix the parser"],
-    [" \n ", "Subagent"],
-  ])("creates a session titled from %j", async (title, expected) => {
+  it("creates a session with a cleaned explicit title", async () => {
     await use((gateway) =>
       gateway.createSession({
         directory: workspace,
         agent: "general",
         model: { providerID: "p", id: "m" },
-        title,
+        title: "## Fix **the** parser\nThen the rest",
         permissions: [],
         metadata: {},
       }),
     );
 
-    expect(stub.requests.at(-1)?.body).toMatchObject({ title: expected });
+    expect(stub.requests.at(-1)?.body).toMatchObject({ title: "Fix the parser" });
   });
+
+  it.each([undefined, " \n ", "## "])(
+    "omits title on session.create for %j so OpenCode auto-names the session",
+    async (title) => {
+      await use((gateway) =>
+        gateway.createSession({
+          directory: workspace,
+          agent: "general",
+          model: { providerID: "p", id: "m" },
+          ...(title === undefined ? {} : { title }),
+          permissions: [],
+          metadata: {},
+        }),
+      );
+
+      expect(stub.requests.at(-1)?.body).not.toHaveProperty("title");
+    },
+  );
 
   it.each([
     ["# Review `gateway.ts`", "Review gateway.ts"],

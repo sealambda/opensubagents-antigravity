@@ -151,6 +151,11 @@ export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 export const StartInputSchema = z.object({
   prompt: z.string().min(1).describe("Task for the OpenCode subagent"),
   directory: z.string().min(1).describe("Absolute path of the project directory"),
+  title: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Optional short 2-6 word label for a new session; omit to let OpenCode auto-name it"),
   model: z.string().min(1).optional().describe("provider/model[#variant]; new sessions only"),
   agent: z.string().min(1).optional().describe("Agent for a new session"),
   sessionID: z

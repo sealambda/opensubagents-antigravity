@@ -550,10 +550,12 @@ function sessionList(
           separator(),
           h(
             "span",
-            { class: `flex w-full min-w-0 items-baseline justify-between gap-3 text-xs ${MUTED}` },
+            {
+              class: `flex w-full min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-xs ${MUTED}`,
+            },
             h(
               "span",
-              { class: "flex min-w-0 items-baseline gap-2" },
+              { class: "flex max-w-full min-w-0 items-baseline gap-1.5" },
               h("span", { class: "shrink-0 font-medium" }, STATE_LABELS[state]),
               session.model
                 ? [
@@ -565,7 +567,7 @@ function sessionList(
             separator(),
             h(
               "span",
-              { class: "max-w-28 shrink-0 truncate font-mono", title: session.directory },
+              { class: "max-w-full min-w-0 truncate font-mono", title: session.directory },
               basename,
             ),
           ),
@@ -752,12 +754,12 @@ export function renderSidePane(
       h(
         "div",
         // The floor lets an auto-sized inline frame grow: 100dvh alone reports its current height.
-        { class: "flex min-h-dvh flex-col @split:h-dvh @split:min-h-128" },
+        { class: "flex min-h-dvh flex-col @split:h-dvh @split:min-h-128 @split:overflow-hidden" },
         h(
           "div",
           {
             class:
-              "grid min-w-0 grow grid-cols-1 @split:min-h-0 @split:grid-cols-[13rem_minmax(0,1fr)] @split:grid-rows-[minmax(0,1fr)] @4xl:grid-cols-[16rem_minmax(0,1fr)]",
+              "grid min-w-0 grow grid-cols-1 @split:min-h-0 @split:grid-cols-[14.5rem_minmax(0,1fr)] @split:grid-rows-[minmax(0,1fr)] @4xl:grid-cols-[16rem_minmax(0,1fr)]",
           },
           h(
             "div",
@@ -784,7 +786,7 @@ export function renderSidePane(
           h(
             "div",
             {
-              class: `min-w-0 @split:min-h-0 @split:overflow-y-auto ${drilledIn ? "" : "@max-split:hidden"}`,
+              class: `min-w-0 overflow-x-hidden @split:min-h-0 @split:overflow-y-auto ${drilledIn ? "" : "@max-split:hidden"}`,
               "data-view": "detail",
               "data-scroller": "",
             },

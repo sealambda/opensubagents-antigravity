@@ -19,11 +19,12 @@ and native background task wakeup.
 2. **Isolate parallel writers with git worktrees.** Before launching two or more
    subagents that edit files in the same repository, create a dedicated git
    worktree per writer and pass each worktree's absolute path as `directory`.
-   Read-only subagents may share a directory.
-3. **Dispatch first, then wait.**
-   - Call `start` with `prompt`, `directory`, and optional `model`
-     (`provider/model[#variant]`, new sessions only), `agent`, or `sessionID`
-     (to resume a managed session).
+   Read-only subagents can share a directory.
+3. **Dispatch subagents.**
+   - Call `start` with `prompt` and `directory`. Pass a short 2 to 6 word
+     `title` for new sessions, or omit it to let OpenCode name the session.
+     Optionally pass `model` (new sessions only), `agent`, or `sessionID` to
+     resume a managed session.
    - `start` returns `{ sessionID, messageID }` immediately and mounts a live
      inline card in Antigravity Desktop.
    - Launch all independent parallel `start` calls before calling `wait`.
