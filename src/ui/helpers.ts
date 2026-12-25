@@ -21,6 +21,7 @@ export function incarnationOf({
 
 export const STATE_LABELS: Record<RunState, string> = {
   running: "Running",
+  retrying: "Retrying",
   succeeded: "Done",
   failed: "Failed",
   interrupted: "Stopped",
@@ -78,14 +79,48 @@ export function externalUrl(href: string): string | null {
   return url?.protocol === "http:" || url?.protocol === "https:" ? url.href : null;
 }
 
+/** A `file:` path below the workspace shortened to it; anything else as it is. */
+export function workspaceRelative(path: string, workspaceUri: string | undefined): string {
+  if (workspaceUri === undefined) return path;
+  const workspace = localPath(workspaceUri)?.path.replace(/\/+$/, "");
+  return workspace !== undefined && path.startsWith(`${workspace}/`)
+    ? path.slice(workspace.length + 1)
+    : path;
+}
+
+/** When the turn last showed a sign of life, as far as its snapshot tells. */
+export function lastActivityAt({
+  startedAt,
+  updatedAt,
+  parts,
+}: Pick<StatusDetailOutput, "startedAt" | "updatedAt" | "parts">): number {
+  let latest = Math.max(startedAt, updatedAt);
+  for (const part of parts) {
+    if (part.type === "user") latest = Math.max(latest, part.createdAt ?? 0);
+    if (part.type !== "tool") continue;
+    latest = Math.max(latest, part.tool.startedAt ?? 0, part.tool.completedAt ?? 0);
+  }
+  return latest;
+}
+
 const costFormat = new Intl.NumberFormat("en", {
   style: "currency",
   currency: "USD",
   maximumFractionDigits: 4,
 });
 
-export function formatCostLabel(cost: number): string {
-  return Number.isFinite(cost) && cost > 0 ? costFormat.format(cost) : "Cost not reported";
+/** Null when OpenCode reports no cost, as with a subscription. */
+export function formatCost(cost: number): string | null {
+  return Number.isFinite(cost) && cost > 0 ? costFormat.format(cost) : null;
+}
+
+const tokenFormat = new Intl.NumberFormat("en", {
+  notation: "compact",
+  maximumFractionDigits: 1,
+});
+
+export function formatTokens(count: number): string {
+  return tokenFormat.format(count).replace("K", "k");
 }
 
 export function formatDuration(ms: number): string {
@@ -94,6 +129,30 @@ export function formatDuration(ms: number): string {
   const seconds = Math.floor(safe / 1000);
   if (seconds < 60) return `${seconds}s`;
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+}
+
+export interface ParsedModel {
+  readonly provider: string | null;
+  readonly model: string;
+  readonly effort: string | null;
+}
+
+/** Splits `provider/model#effort` into structured dashboard fields. */
+export function parseModel(raw: string | undefined): ParsedModel {
+  if (!raw) return { provider: null, model: "Default", effort: null };
+  const hash = raw.indexOf("#");
+  const head = hash === -1 ? raw : raw.slice(0, hash);
+  const effort = hash === -1 ? null : raw.slice(hash + 1) || null;
+  const slash = head.indexOf("/");
+  if (slash === -1) return { provider: null, model: head || "Default", effort };
+  const provider = head.slice(0, slash) || null;
+  const model = head.slice(slash + 1) || head;
+  return { provider, model, effort };
+}
+
+/** The final path segment of a directory path for compact display. */
+export function basenameOf(directory: string): string {
+  return directory.split("/").filter(Boolean).at(-1) ?? directory;
 }
 
 /** A finished tool call's input and output no longer change. */

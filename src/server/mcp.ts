@@ -24,6 +24,7 @@ import {
   MAX_CALL_TOOL_RESULT_BYTES,
   MAX_RESULT_BYTES,
   MAX_TOOL_SUMMARY_CHARS,
+  PANE_URI,
   ROOT_CONVERSATION_META_KEY,
   SERVER_NAME,
   SERVER_VERSION,
@@ -168,6 +169,11 @@ function describeTurn(
         : `Call cancel({ sessionID: "${turn.sessionID}", messageID: "${turn.messageID}" }) to remove it.`;
     const identity = [
       `Session ${turn.sessionID}${title}: ${turn.state}`,
+      ...(turn.retry === undefined
+        ? []
+        : [
+            `Provider retry: attempt ${turn.retry.attempt}, next at ${new Date(turn.retry.at).toISOString()} (afterRetryAt: ${turn.retry.at}).`,
+          ]),
       ...(turn.queued
         ? [
             TERMINAL_STATES.has(turn.state)
@@ -211,9 +217,11 @@ function describeTurn(
     };
     const pendingRoom = Math.min(SUMMARY_PENDING_CHARS, room - sizeOf(describePending(turn, 0)));
     const pending = take(describePending(turn, pendingRoom));
-    const errorChars = Math.max(SUMMARY_MIN_ERROR_CHARS, Math.min(SUMMARY_ERROR_CHARS, room - 12));
+    // 24: the label, its HTTP status and what `headAndTail` adds.
+    const errorChars = Math.max(SUMMARY_MIN_ERROR_CHARS, Math.min(SUMMARY_ERROR_CHARS, room - 24));
+    const label = turn.errorStatus === undefined ? "Error" : `Error (HTTP ${turn.errorStatus})`;
     const error = take(
-      turn.error === null ? [] : [`Error: ${headAndTail(turn.error, errorChars)}`],
+      turn.error === null ? [] : [`${label}: ${headAndTail(turn.error, errorChars)}`],
     );
     const files = take(
       fittingLines(
@@ -247,7 +255,14 @@ function describeTurn(
 
 const describeWait = (turn: WaitOutput): Summary =>
   describeTurn(turn, {
-    notices: turn.timedOut ? ["Timed out; call wait again."] : [],
+    notices: [
+      ...(turn.timedOut ? ["Timed out; call wait again."] : []),
+      ...(!turn.timedOut && turn.state === "retrying" && turn.retry !== undefined
+        ? [
+            `The provider retry is stalled. Call cancel to ${turn.queued ? "withdraw the queued prompt" : "stop the turn"}, or wait with afterRetryAt: ${turn.retry.at} to keep waiting.`,
+          ]
+        : []),
+    ],
     prose: turn.text,
   });
 
@@ -268,6 +283,11 @@ function describeStart({
         return `Turn ${messageID} in session ${sessionID} is queued behind an earlier turn in ${directory}. Call wait with this messageID.`;
       }
       return `Started turn ${messageID} in session ${sessionID} with ${model} in ${directory}.`;
+    case "retrying":
+      if (queued) {
+        return `Turn ${messageID} in session ${sessionID} is queued behind a retrying turn in ${directory}. Call wait or status with this messageID.`;
+      }
+      return `Turn ${messageID} in session ${sessionID} is retrying after a provider error in ${directory}. Call wait or status with this messageID.`;
     case "needs_input":
       return `Turn ${messageID} in session ${sessionID} is waiting for user input (needs_input) in ${directory}. Call wait or status for pending requests.`;
     default:
@@ -278,9 +298,10 @@ function describeStart({
 function describeSessions(sessions: readonly SessionSummary[]): string[] {
   return [
     `${sessions.length} session(s)`,
-    ...sessions.map(
-      (session) => `${session.sessionID} ${session.state} ${session.title} (${session.directory})`,
-    ),
+    ...sessions.map(({ sessionID, state, title, directory, error }) => {
+      const line = `${sessionID} ${state} ${title} (${directory})`;
+      return error === undefined ? line : `${line}: ${error}`;
+    }),
   ];
 }
 
@@ -379,6 +400,7 @@ function outputFields(value: Record<string, unknown>): LogFields {
     messageID: turn["messageID"],
     toolID: Predicate.isObject(toolCall) ? toolCall["id"] : undefined,
     state: turn["state"],
+    errorStatus: turn["errorStatus"],
     outcome: turn["outcome"],
     timedOut: turn["timedOut"],
     truncated: turn["truncated"],
@@ -488,26 +510,25 @@ export function createMcpServer(
   };
 
   // Hosts read this from the content item and fall back to the listing, so both carry it.
-  const resourceMeta = { ui: { permissions: { clipboardWrite: {} } } };
-  registerAppResource(
-    server,
-    "OpenCode subagent card",
-    APP_URI,
-    { _meta: resourceMeta },
-    async () => {
-      const htmlPath = appHtmlPath ?? path.resolve(import.meta.dirname, "app.html");
-      return {
-        contents: [
-          {
-            uri: APP_URI,
-            mimeType: APP_MIME_TYPE,
-            text: await readFile(htmlPath, "utf8"),
-            _meta: resourceMeta,
-          },
-        ],
-      };
-    },
-  );
+  // Inline cards ask the host for a single outer frame and grow in the chat flow; the side pane
+  // fills its container without an extra frame.
+  const cardResourceMeta = {
+    ui: { permissions: { clipboardWrite: {} }, prefersBorder: true },
+    "com.google.antigravity/ui": { scrollable: false },
+  };
+  const paneResourceMeta = {
+    ui: { permissions: { clipboardWrite: {} }, prefersBorder: false },
+  };
+  const readAppHtml = () =>
+    readFile(appHtmlPath ?? path.resolve(import.meta.dirname, "app.html"), "utf8");
+  for (const [name, uri, meta] of [
+    ["OpenCode subagent card", APP_URI, cardResourceMeta],
+    ["OpenCode subagents pane", PANE_URI, paneResourceMeta],
+  ] as const) {
+    registerAppResource(server, name, uri, { _meta: meta }, async () => ({
+      contents: [{ uri, mimeType: APP_MIME_TYPE, text: await readAppHtml(), _meta: meta }],
+    }));
+  }
 
   registerAppTool(
     server,
@@ -540,7 +561,7 @@ export function createMcpServer(
       inputSchema: StatusInputSchema,
       annotations: { readOnlyHint: true },
       _meta: {
-        ui: { resourceUri: APP_URI },
+        ui: { resourceUri: PANE_URI },
         "com.google.antigravity/ui": {
           entrypoints: [{ type: "aux_pane", title: AUX_PANE_TITLE }],
         },
@@ -562,7 +583,7 @@ export function createMcpServer(
     {
       title: "Wait for OpenCode",
       description:
-        "Block until a turn finishes or needs input, then return its result. Always pass the messageID from start: without it, a call made right after start can report the previous turn.",
+        "Block until a turn finishes, needs input or stalls on provider retries, then return its result. Always pass the messageID from start: without it, a call made right after start can report the previous turn.",
       inputSchema: WaitInputSchema,
       annotations: { readOnlyHint: true },
     },

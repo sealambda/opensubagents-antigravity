@@ -12,10 +12,11 @@ import {
   MAX_WAIT_MS,
   MAX_WAIT_TIMEOUT_SECONDS,
   OPENCODE_DOORBELL_EVENTS,
-  OPENCODE_LIST_DOORBELL_EVENTS,
   PROMPT_HASH_METADATA_KEY,
   ROOT_CONVERSATION_METADATA_KEY,
   SENT_AT_METADATA_KEY,
+  STALLED_RETRY_ATTEMPTS,
+  STALLED_RETRY_WAIT_MS,
   TERMINAL_STATES,
   WAIT_FALLBACK_POLL_MS,
   WAIT_STOP_STATES,
@@ -31,6 +32,7 @@ import type {
   CancelInput,
   CancelOutcome,
   CancelOutput,
+  RetryView,
   RunState,
   StartInput,
   StartOutput,
@@ -77,6 +79,7 @@ import {
   detailReader,
   invalidateList,
   LAST_LOOK_TIMEOUT_MS,
+  listDoorbell,
   longPoll,
   readSessionList,
   readUntil,
@@ -87,7 +90,8 @@ import {
 export { computeSnapshotVersion } from "./turn-snapshot.js";
 export type { HandlerError };
 
-const TITLE_CHARS = 80;
+/** Refused credentials or payment, which no retry gets past. */
+const HOPELESS_STATUSES: ReadonlySet<number> = new Set([401, 402, 403]);
 /** As long as the suffix of OpenCode's own session IDs. */
 const SESSION_ID_CHARS = 26;
 /** How long `cancel` waits for OpenCode to record how an interrupted turn ended. */
@@ -365,13 +369,12 @@ export const startTurn = Effect.fn("startTurn")(function* (
       message: "OpenCode has no default model here. Pass `model` as provider/model[#variant].",
     });
   }
-  const title = input.prompt.trim().split("\n", 1)[0] ?? "";
   const session = yield* gateway.createSession({
     ...(input.clientTurnID === undefined ? {} : { id: sessionIDFor(input.clientTurnID) }),
     directory,
     agent: input.agent ?? DEFAULT_AGENT,
     model: yield* parseModelSpec(requested),
-    title: title.slice(0, TITLE_CHARS).toWellFormed() || "Delegated task",
+    ...(input.title === undefined ? {} : { title: input.title }),
     permissions: DEFAULT_SUBAGENT_PERMISSIONS,
     metadata: {
       [MANAGED_BY_KEY]: MANAGED_BY_VALUE,
@@ -420,8 +423,7 @@ export const getStatus = Effect.fn("getStatus")(function* (
     );
     return yield* longPoll(yield* read, input, {
       deadline,
-      events: OPENCODE_LIST_DOORBELL_EVENTS,
-      isRelevant: () => true,
+      ...(yield* listDoorbell(conversationID)),
       read,
       isSettled: () => false,
     });
@@ -445,6 +447,21 @@ export const getStatus = Effect.fn("getStatus")(function* (
   return detail;
 });
 
+/**
+ * Whether a retry is worth handing back to the caller, which may rather cancel than wait: a long
+ * delay, repeated failures or a refusal. `afterRetryAt` skips the retries it has already seen.
+ */
+const isStalledRetry = (
+  retry: RetryView | undefined,
+  now: number,
+  afterRetryAt: number | undefined,
+): boolean =>
+  retry !== undefined &&
+  (afterRetryAt === undefined || retry.at > afterRetryAt) &&
+  (retry.at - now >= STALLED_RETRY_WAIT_MS ||
+    retry.attempt >= STALLED_RETRY_ATTEMPTS ||
+    (retry.status !== undefined && HOPELESS_STATUSES.has(retry.status)));
+
 export const waitForTurn = Effect.fn("waitForTurn")(function* (
   input: WaitInput,
 ): Effect.fn.Return<WaitOutput, HandlerError, OpenCodeGateway> {
@@ -459,7 +476,6 @@ export const waitForTurn = Effect.fn("waitForTurn")(function* (
    * `LAST_LOOK_TIMEOUT_MS` and by at most `DIFF_TIMEOUT_MS`.
    */
   const deadline = (yield* Clock.currentTimeMillis) + timeoutMs;
-  const stops = (snapshot: { readonly state: RunState }) => WAIT_STOP_STATES.has(snapshot.state);
 
   // Diffs are costly to compute, so they are read once, after the loop.
   const first = yield* readSnapshot(sessionID, {
@@ -472,13 +488,22 @@ export const waitForTurn = Effect.fn("waitForTurn")(function* (
     });
   }
   let latest: StatusDetailOutput = first.value.detail;
+  let stopped = false;
+  /** Keeps `detail` as the latest, and says whether the wait ends on it. */
+  const observe = (detail: StatusDetailOutput) =>
+    Effect.map(Clock.currentTimeMillis, (now) => {
+      latest = detail;
+      stopped =
+        WAIT_STOP_STATES.has(detail.state) || isStalledRetry(detail.retry, now, input.afterRetryAt);
+      return stopped;
+    });
   // Without a `messageID`, stay on the turn seen first even if another prompt arrives.
   const messageID = latest.messageID ?? undefined;
-  if (!stops(latest)) {
+  if (!(yield* observe(latest))) {
     // A restarting service must not end a long wait; the next wakeup reads again.
     const probe = readSnapshot(sessionID, { includeDiff: false, messageID }).pipe(
       // Another prompt's result must never be returned as this turn's.
-      Effect.tap(({ detail, prompt }) =>
+      Effect.tap(({ prompt }) =>
         messageID !== undefined && prompt !== first.value.prompt
           ? Effect.fail(
               new UnknownTurnError({
@@ -487,20 +512,20 @@ export const waitForTurn = Effect.fn("waitForTurn")(function* (
                 message: replacedMessage(sessionID, messageID),
               }),
             )
-          : Effect.sync(() => (latest = detail)),
+          : Effect.void,
       ),
-      Effect.map(({ detail }) => detail),
-      Effect.catchTag("OpenCodeServiceError", () => Effect.succeed(latest)),
+      Effect.flatMap(({ detail }) => observe(detail)),
+      Effect.catchTag("OpenCodeServiceError", () => Effect.sync(() => stopped)),
     );
-    const stopped = yield* readUntil({
+    const woken = yield* readUntil({
       events: OPENCODE_DOORBELL_EVENTS,
       isRelevant: concerns(sessionID),
       read: probe,
-      done: stops,
+      done: Boolean,
       fallbackMs: WAIT_FALLBACK_POLL_MS,
     }).pipe(before(deadline));
     // The turn may have finished without its event arriving, so look once more.
-    if (Option.isNone(stopped)) {
+    if (Option.isNone(woken)) {
       yield* probe.pipe(Effect.timeoutOption(Duration.millis(LAST_LOOK_TIMEOUT_MS)));
     }
   }
@@ -526,12 +551,14 @@ export const waitForTurn = Effect.fn("waitForTurn")(function* (
     ownerConversationID,
     workspaceUri,
     parts,
+    turns,
+    omittedTurnCount,
     ...output
   } = latest;
   const result = yield* truncateStatusPayload<WaitOutput>({
     ...output,
     ...changes,
-    timedOut: !stops(latest),
+    timedOut: !stopped,
   });
   yield* logTrimmed(sessionID, result.truncated);
   return result;
@@ -619,7 +646,7 @@ const interruptTurn = Effect.fnUntraced(function* ({
   if (!current.turn.idle && !isSuperseded(current)) current = yield* read;
   const { turn } = current;
   if (isSuperseded(current)) return yield* leaveStale(turn);
-  if (turn.idle) return result("already_completed", yield* readState(turn));
+  if (turn.idle || turn.halted) return result("already_completed", yield* readState(turn));
   const { interrupted } = yield* gateway.interruptSession(sessionID);
   // OpenCode accepts an interrupt before it records how the turn ended, and the turn may have
   // finished on its own first, so report the record rather than the request.

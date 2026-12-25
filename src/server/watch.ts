@@ -6,6 +6,7 @@ import {
   MAX_COMPLETED_SESSIONS,
   OPENCODE_DOORBELL_EVENTS,
   OPENCODE_LIST_DOORBELL_EVENTS,
+  OPENCODE_RETRY_END_EVENTS,
   TERMINAL_STATES,
 } from "../shared/constants.js";
 import {
@@ -42,9 +43,15 @@ export const LAST_LOOK_TIMEOUT_MS = 250;
 const LIST_CACHE_TTL_MS = 3_000;
 const LIST_CACHE_MAX_ENTRIES = 32;
 const LIST_EVENTS: ReadonlySet<string> = new Set(OPENCODE_LIST_DOORBELL_EVENTS);
-/** Events after which a turn's files may differ; tool progress, text and usage change none. */
-const DIFF_EVENTS: ReadonlySet<string> = new Set([
+const RETRY_END_EVENTS: ReadonlySet<string> = new Set(OPENCODE_RETRY_END_EVENTS);
+/** What a wait for a session list subscribes to. */
+const LIST_SUBSCRIPTION: readonly DoorbellEventType[] = [
   ...OPENCODE_LIST_DOORBELL_EVENTS,
+  ...OPENCODE_RETRY_END_EVENTS,
+];
+/** Events after which a turn's files may differ: lifecycle ones but a retry's, and ended tools. */
+const DIFF_EVENTS: ReadonlySet<string> = new Set([
+  ...OPENCODE_LIST_DOORBELL_EVENTS.filter((event) => event !== "session.retry.scheduled"),
   "session.tool.success",
   "session.tool.failed",
 ]);
@@ -74,6 +81,37 @@ function forgetList(cache: ListCache, conversationID: string): void {
   cache.epoch += 1;
   cache.entries.delete(conversationID);
 }
+
+/**
+ * Whether an event can have changed a conversation's list, whose cached copy is then forgotten. A
+ * step starts or ends all the time, so it counts only for a session the list shows as retrying.
+ */
+function changedList(
+  cache: ListCache,
+  conversationID: string,
+  { type, sessionID }: RawGatewayEvent,
+): boolean {
+  const showsRetry = () =>
+    cache.entries
+      .get(conversationID)
+      ?.sessions.some(
+        (session) => session.sessionID === sessionID && session.state === "retrying",
+      ) === true;
+  const changed = LIST_EVENTS.has(type) || (RETRY_END_EVENTS.has(type) && showsRetry());
+  if (changed) forgetList(cache, conversationID);
+  return changed;
+}
+
+/** What wakes a wait for a conversation's session list. */
+export const listDoorbell = Effect.fnUntraced(function* (conversationID: string) {
+  const cache = listCacheOf(yield* OpenCodeGateway);
+  return {
+    events: LIST_SUBSCRIPTION,
+    // `server.connected` covers what may have been missed.
+    isRelevant: (event: RawGatewayEvent): boolean =>
+      changedList(cache, conversationID, event) || event.type === "server.connected",
+  };
+});
 
 export const invalidateList = Effect.fnUntraced(function* (conversationID: string | undefined) {
   const gateway = yield* OpenCodeGateway;
@@ -305,10 +343,10 @@ export const watchPane = Effect.fnUntraced(function* (
       events:
         detail !== undefined && !TERMINAL_STATES.has(detail.state)
           ? OPENCODE_DOORBELL_EVENTS
-          : OPENCODE_LIST_DOORBELL_EVENTS,
+          : LIST_SUBSCRIPTION,
       isRelevant: (event) => {
-        const changesList = conversationID !== undefined && LIST_EVENTS.has(event.type);
-        if (changesList) forgetList(cache, conversationID);
+        const changesList =
+          conversationID !== undefined && changedList(cache, conversationID, event);
         // `server.connected` changes nothing by itself: it only covers what may have been missed.
         const forList = changesList || (scoped && event.type === "server.connected");
         const forDetail = selected?.isRelevant(event) ?? false;

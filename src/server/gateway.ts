@@ -10,8 +10,11 @@ import {
   OpenCode,
   type OpenCodeClient,
   type SessionInfo,
+  type SessionMessageAssistantRetry,
   type SessionMessageAssistantTool,
+  type SessionMessageCompaction,
   type SessionMessageInfo,
+  type SessionStructuredError,
 } from "@opencode/client";
 import { type EnsureOptions, Service } from "@opencode/client/service";
 import { Clock, Effect, Layer, Predicate } from "effect";
@@ -19,6 +22,9 @@ import { z } from "zod";
 import {
   DEFAULT_DIFF_CONTEXT_LINES,
   MANAGED_BY_KEY,
+  MAX_RETRY_MESSAGE_CHARS,
+  MAX_RETRY_TYPE_CHARS,
+  MAX_SESSION_ERROR_CHARS,
   PROMPT_HASH_METADATA_KEY,
   ROOT_CONVERSATION_METADATA_KEY,
   SENT_AT_METADATA_KEY,
@@ -35,11 +41,14 @@ import {
 import type {
   FileDiffView,
   PendingFormView,
+  RetryView,
   RunState,
   SessionSummary,
   ToolCallView,
+  TurnNoticePart,
   TurnPart,
 } from "../shared/schema.js";
+import { cleanSessionTitle } from "../shared/title.js";
 import { OpenCodeServiceError, SessionNotFoundError, UpstreamProtocolError } from "./errors.js";
 import { logEvent } from "./logging.js";
 import {
@@ -48,11 +57,15 @@ import {
   directoryAt,
   newestPromptIndex,
   resolveWorkspaceFileUri,
+  restartedSince,
+  retryOf,
+  stepStoppedAt,
   summaryState,
   textOf,
   toolsOf,
   trimTool,
   turnEnd,
+  userPart,
 } from "./validation.js";
 
 const SERVICE_HINT = "Ensure OpenCode v2 is installed and run `opencode` once in a terminal.";
@@ -69,6 +82,11 @@ const TOOL_IO_CHARS = 8_000;
 const PATCH_PREVIEW_CHARS = 16_000;
 const SUMMARY_CHARS = 200;
 const SUMMARY_KEYS = ["command", "filePath", "path", "pattern"];
+/** How much of a provider's error body explains a message that says nothing by itself. */
+const ERROR_BODY_CHARS = 300;
+/** Messages that only restate that a request failed, the empty one included. */
+const GENERIC_ERROR =
+  /^(?:(?:provider )?(?:request|api call) failed(?: with status(?: code)? \d{3})?|(?:unknown|provider|upstream|internal server) error|bad request|too many requests|(?:http |status )?(?:error )?\d{3})?[.!]?$/i;
 /** Tools that report the files they changed in `metadata.files`. */
 const PATCHING_TOOLS = new Set(["edit", "patch"]);
 
@@ -152,7 +170,7 @@ function toRawSession(info: SessionInfo): RawSession {
   const rootConversationID = info.metadata?.[ROOT_CONVERSATION_METADATA_KEY];
   return {
     id: info.id,
-    title: clip(info.title ?? "", SUMMARY_CHARS),
+    title: cleanSessionTitle(info.title ?? "") || info.id,
     directory: info.location.directory,
     ...(info.model ? { model: formatModel(info.model) } : {}),
     ...(Predicate.isString(managedBy) ? { managedBy } : {}),
@@ -328,6 +346,87 @@ const heldPromptOf = (
   };
 };
 
+/** The provider's reason, with the start of its response where the message alone gives none. */
+function errorText({ message, response }: SessionStructuredError): string {
+  const reason = message.trim();
+  const body = response?.body.replace(/\s+/g, " ").trim();
+  if (!body || !GENERIC_ERROR.test(reason)) return reason;
+  const snippet = clip(body, ERROR_BODY_CHARS);
+  return reason === "" ? snippet : `${reason}: ${snippet}`;
+}
+
+/** The HTTP status, if OpenCode recorded a usable one. */
+const statusOf = ({ status }: SessionStructuredError): number | undefined =>
+  Number.isInteger(status) ? status : undefined;
+
+function errorOf(error: SessionStructuredError | undefined) {
+  if (error === undefined) return {};
+  const status = statusOf(error);
+  return { error: errorText(error), ...(status === undefined ? {} : { errorStatus: status }) };
+}
+
+/** The client does not validate answers, so what the result schema requires is made sure of here. */
+function toRetryView({ attempt, at, error }: SessionMessageAssistantRetry): RetryView {
+  const status = statusOf(error);
+  return {
+    attempt: Math.max(1, Math.trunc(Number.isFinite(attempt) ? attempt : 1)),
+    at: Number.isFinite(at) ? at : 0,
+    message: clip(errorText(error), MAX_RETRY_MESSAGE_CHARS),
+    type: clip(error.type, MAX_RETRY_TYPE_CHARS),
+    ...(status === undefined ? {} : { status }),
+  };
+}
+
+/** One line about an error, for a session list: at most `MAX_SESSION_ERROR_CHARS`. */
+function errorSummary(message: string, status: number | undefined): string {
+  const [line = ""] = message.split("\n", 1);
+  const summary = status === undefined ? line : `HTTP ${status}: ${line}`;
+  // One character is left for the ellipsis.
+  return clip(summary, MAX_SESSION_ERROR_CHARS - 1);
+}
+
+/**
+ * The summary of a session shown as running, given its newest message: it may wait on a retry or,
+ * without an execution, have stopped on an error or during a retry that nothing is left to make.
+ */
+function withNewestStep(
+  summary: SessionSummary,
+  session: RawSession,
+  newest: RawTurnMessage,
+  active: boolean,
+  now: number,
+): SessionSummary {
+  const at = stepStoppedAt(newest);
+  const retry = retryOf(newest);
+  if (at === undefined || (active && retry === undefined)) return summary;
+  if (!active && restartedSince(session.busyAt, at, now)) return summary;
+  const message = newest.error ?? retry?.message;
+  const error =
+    message === undefined
+      ? {}
+      : { error: errorSummary(message, newest.errorStatus ?? retry?.status) };
+  return active
+    ? { ...summary, ...error, state: "retrying" }
+    : { ...summary, ...error, state: "failed", activityAt: at };
+}
+
+function compactionNotice(message: SessionMessageCompaction): TurnNoticePart {
+  const notice: Pick<TurnNoticePart, "level" | "text"> =
+    message.status === "failed"
+      ? {
+          level: "error",
+          text: clip(
+            `Context compaction failed: ${errorText(message.error)}`,
+            MAX_RETRY_MESSAGE_CHARS,
+          ),
+        }
+      : {
+          level: "info",
+          text: message.status === "running" ? "Compacting context…" : "Context compacted",
+        };
+  return { type: "notice", id: message.id, ...notice };
+}
+
 /** `withContent` false leaves an assistant message as a shell that only marks its place. */
 const toTurnMessage = Effect.fnUntraced(function* (
   message: SessionMessageInfo,
@@ -354,28 +453,43 @@ const toTurnMessage = Effect.fnUntraced(function* (
       parts,
       tools,
       text: textOf(parts),
-      ...(message.error ? { error: message.error.message } : {}),
+      ...(message.retry ? { retry: toRetryView(message.retry) } : {}),
+      ...errorOf(message.error),
+      ...(message.time.completed === undefined ? {} : { completedAt: message.time.completed }),
+      ...(message.finish === undefined ? {} : { finish: message.finish }),
       ...(tools.some((tool) => tool.clipped || tool.upstreamTruncated)
         ? { outputTruncated: true }
         : {}),
     };
   }
   if (message.type === "idle") {
+    return { ...base, ...empty, outcome: message.outcome, ...errorOf(message.error) };
+  }
+  if (message.type === "compaction") {
     return {
       ...base,
       ...empty,
-      outcome: message.outcome,
-      ...(message.error ? { error: message.error.message } : {}),
+      parts: [compactionNotice(message)],
+      compactionStatus: message.status,
+      ...(message.status === "failed" ? errorOf(message.error) : {}),
     };
   }
-  return {
-    ...base,
-    ...empty,
-    ...moveOf(message),
-    ...(message.type === "user"
-      ? { ...sentAtOf(message.metadata), ...heldPromptOf(message.text, message.metadata) }
-      : {}),
-  };
+  if (message.type === "user") {
+    const sent = sentAtOf(message.metadata);
+    const held = heldPromptOf(message.text, message.metadata);
+    return {
+      ...base,
+      ...empty,
+      ...sent,
+      ...held,
+      // Cheap, so every prompt has its part: a follow-up is shown outside its own turn too.
+      parts:
+        held.promptText === undefined
+          ? []
+          : [userPart(message.id, held.promptText, sent.sentAt ?? message.time.created)],
+    };
+  }
+  return { ...base, ...empty, ...moveOf(message) };
 });
 
 /**
@@ -629,6 +743,23 @@ function makeGateway(
       }),
     );
 
+  /** The session's newest message, without its content; none when that cannot be read. */
+  const newestMessage = (sessionID: string) =>
+    call("message.list", async ({ client }, signal) => {
+      const { data } = await client.message.list(
+        { sessionID, limit: 1, order: "desc" },
+        { signal },
+      );
+      return data[0];
+    }).pipe(
+      Effect.flatMap((message) =>
+        message === undefined
+          ? Effect.succeed(undefined)
+          : toTurnMessage(message, false, undefined, {}),
+      ),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+
   /** `undefined` for a session deleted since it was named. */
   const findSession = (sessionID: string) =>
     call("session.get", async ({ client }, signal) => {
@@ -678,8 +809,14 @@ function makeGateway(
         );
         const blocked = permissions.length > 0 || forms.length > 0;
         const now = yield* Clock.currentTimeMillis;
-        const state = summaryState(session, blocked, isActive(session.id), queuedAt, now);
-        return toSessionSummary(session, state, queuedAt);
+        const active = isActive(session.id);
+        const state = summaryState(session, blocked, active, queuedAt, now);
+        const summary = toSessionSummary(session, state, queuedAt);
+        // Only a session shown as running is asked: the others have recorded how they ended.
+        const newest = state === "running" ? yield* newestMessage(session.id) : undefined;
+        return newest === undefined
+          ? summary
+          : withNewestStep(summary, session, newest, active, now);
       }),
       { concurrency: SESSION_CONCURRENCY },
     );
@@ -708,13 +845,24 @@ function makeGateway(
     createSession: ({ id, directory, agent, model, title, permissions, metadata }) =>
       call(
         "session.create",
-        async ({ client }, signal) =>
-          toRawSession(
+        async ({ client }, signal) => {
+          const cleanedTitle = title === undefined ? "" : cleanSessionTitle(title);
+          return toRawSession(
             await client.session.create(
-              { id, title, agent, model, location: { directory }, permissions, metadata },
+              {
+                id,
+                // Omit title when unset so OpenCode's native auto-title generator names the session.
+                ...(cleanedTitle === "" ? {} : { title: cleanedTitle }),
+                agent,
+                model,
+                location: { directory },
+                permissions,
+                metadata,
+              },
               { signal },
             ),
-          ),
+          );
+        },
         "write",
       ),
 

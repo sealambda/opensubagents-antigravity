@@ -66,7 +66,7 @@ function cell(tag: "th" | "td", value: Tokens.TableCell, context: Context): Comp
   return h(
     tag,
     {
-      class: `border border-line-primary px-2 py-1 ${align}`,
+      class: `border border-line-subtle px-2 py-1 ${align}`,
       ...(tag === "th" ? { scope: "col" } : {}),
     },
     children(value.tokens, context),
@@ -76,7 +76,7 @@ function cell(tag: "th" | "td", value: Tokens.TableCell, context: Context): Comp
 function table(token: Tokens.Table, context: Context): ComponentChildren {
   return h(
     "div",
-    { class: "overflow-x-auto", role: "region", "aria-label": "Table", tabIndex: 0 },
+    { class: "overflow-x-auto" },
     h(
       "table",
       { class: "border-collapse" },
@@ -162,8 +162,8 @@ function node(token: Token, context: Context): ComponentChildren {
       return h(
         "figure",
         null,
-        lang ? h("figcaption", { class: "text-xs text-fg-tertiary" }, lang) : null,
-        codeBlock("Code block", h("code", null, text)),
+        lang ? h("figcaption", { class: "text-xs text-fg-secondary" }, lang) : null,
+        codeBlock(h("code", null, text)),
       );
     }
     case "codespan":
@@ -223,6 +223,6 @@ export function renderMarkdown(
     return children(tokens, { open, headingShift: headingBaseLevel - shallowest });
   } catch {
     // Pathological nesting can overflow the stack; the source is still worth reading.
-    return codeBlock("Raw markdown", source);
+    return codeBlock(source);
   }
 }

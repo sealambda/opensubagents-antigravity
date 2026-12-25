@@ -1,28 +1,50 @@
 @import "tailwindcss";
 
-/* SEP-1865 host variables win; the light-dark() fallbacks apply where the host sets none. */
+/*
+ * SEP-1865 host variables win; the light-dark() fallbacks apply where the host sets none.
+ * Two surfaces (canvas and raised) and two text tones.
+ */
 @theme {
   --color-bg-primary: var(--color-background-primary, light-dark(#fff, #111318));
   --color-bg-secondary: var(--color-background-secondary, light-dark(#f6f6f7, #181b22));
-  --color-bg-tertiary: var(--color-background-tertiary, light-dark(#efeff1, #222631));
-  --color-bg-info: var(--color-background-info, light-dark(#e8f1ff, #17253a));
-  --color-bg-success: var(--color-background-success, light-dark(#e6f6ee, #122b22));
-  --color-bg-warning: var(--color-background-warning, light-dark(#fdf3dc, #312510));
-  --color-bg-danger: var(--color-background-danger, light-dark(#fdecec, #36171a));
   --color-fg-primary: var(--color-text-primary, light-dark(#1c1c1f, #f4f4f6));
   --color-fg-secondary: var(--color-text-secondary, light-dark(#45454d, #bcbcc5));
-  --color-fg-tertiary: var(--color-text-tertiary, light-dark(#4b4b54, #b4b4c0));
   --color-fg-info: var(--color-text-info, light-dark(#1e40af, #93c5fd));
   --color-fg-success: var(--color-text-success, light-dark(#0f5c31, #4ade80));
   --color-fg-warning: var(--color-text-warning, light-dark(#753c00, #fbbf24));
   --color-fg-danger: var(--color-text-danger, light-dark(#991b1b, #fca5a5));
+
+  /* Decorative hairlines only: they promise no contrast. */
   --color-line-primary: var(--color-border-primary, light-dark(#dcdce0, #2c3240));
-  --color-line-secondary: var(--color-border-secondary, light-dark(#e8e8eb, #232836));
-  --color-line-warning: var(--color-border-warning, light-dark(#d9a441, #854d0e));
-  --color-line-danger: var(--color-border-danger, light-dark(#e5a19d, #991b1b));
+  --color-line-subtle: var(--color-border-secondary, light-dark(#e8e8eb, #232836));
+
+  /* Outlines and bars that identify a control keep 3:1 on any host (WCAG 2.2, SC 1.4.11). */
+  --color-line-control: color-mix(in oklab, var(--color-fg-primary) 50%, var(--color-bg-primary));
+  --color-diff-add-bg: color-mix(
+    in oklab,
+    var(--color-bg-primary) 85%,
+    var(--color-fg-success) 15%
+  );
+  --color-diff-del-bg: color-mix(in oklab, var(--color-bg-primary) 85%, var(--color-fg-danger) 15%);
+  --color-diff-hunk-bg: color-mix(in oklab, var(--color-bg-primary) 92%, var(--color-fg-info) 8%);
+  --color-alert-warning-bg: color-mix(
+    in oklab,
+    var(--color-bg-primary) 90%,
+    var(--color-fg-warning) 10%
+  );
+  --color-alert-danger-bg: color-mix(
+    in oklab,
+    var(--color-bg-primary) 90%,
+    var(--color-fg-danger) 10%
+  );
   --radius-sm: var(--border-radius-sm, 0.375rem);
   --radius-md: var(--border-radius-md, 0.5rem);
-  --radius-lg: var(--border-radius-lg, 0.75rem);
+  --text-md: var(--font-text-md-size, 0.875rem);
+  --text-sm: var(--font-text-sm-size, 0.8125rem);
+  --text-xs: var(--font-text-xs-size, 0.75rem);
+
+  /* The side pane splits into list and detail from this container width. */
+  --container-split: 40rem;
 }
 
 /*
@@ -32,6 +54,8 @@
 @theme inline {
   --font-sans: var(--font-sans, system-ui, -apple-system, sans-serif);
   --font-mono: var(--font-mono, ui-monospace, "SFMono-Regular", "Menlo", monospace);
+  --font-weight-medium: var(--font-weight-medium, 500);
+  --font-weight-semibold: var(--font-weight-semibold, 600);
   --color-ring-primary: var(--color-ring-primary, light-dark(#2563eb, #60a5fa));
 }
 
@@ -39,6 +63,12 @@
   /* Dark until `applyDocumentTheme` sets the host's theme, matching the default brand marks. */
   :root {
     color-scheme: dark;
+  }
+
+  /* Keep overscroll bounce off only in the full-height side pane; inline cards must chain wheel scroll to the chat. */
+  :root[data-surface="side_pane"],
+  :root[data-surface="side_pane"] body {
+    overscroll-behavior: none;
   }
 
   button:not(:disabled),
@@ -54,17 +84,55 @@
   /* Keeps a focused element clear of the edges of whatever scrolls it. */
   :root,
   nav,
-  [role="region"] {
+  [data-scroller] {
     scroll-padding-block: 48px;
   }
+}
 
-  @media (prefers-reduced-motion: reduce) {
-    *,
-    ::before,
-    ::after {
-      animation: none;
-      transition: none;
-      scroll-behavior: auto;
-    }
+/* Unlayered, so that these win over the utilities. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none;
+    transition: none;
+    scroll-behavior: auto;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --color-fg-secondary: var(--color-fg-primary);
+    --color-line-primary: var(--color-fg-primary);
+    --color-line-subtle: var(--color-fg-primary);
+    --color-line-control: var(--color-fg-primary);
+  }
+}
+
+/* Forced colours drop backgrounds and shadows, so bars and outlines have to carry the meaning. */
+@media (forced-colors: active) {
+  [data-alert] {
+    border-inline-start: 3px solid CanvasText;
+  }
+
+  [data-dashboard],
+  [data-prompt] {
+    border: 1px solid CanvasText;
+  }
+
+  [data-card-header] {
+    border-block-end: 1px solid CanvasText;
+  }
+
+  [aria-current="true"] {
+    border-inline-start: 3px solid Highlight;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight;
+  }
+
+  [data-diff] [data-gutter] {
+    font-weight: 700;
   }
 }

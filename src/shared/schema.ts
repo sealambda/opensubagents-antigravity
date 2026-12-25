@@ -9,12 +9,22 @@ import { MAX_WAIT_MS, MAX_WAIT_TIMEOUT_SECONDS } from "./constants.js";
 
 export const RunStateSchema = z.enum([
   "running",
+  "retrying",
   "succeeded",
   "failed",
   "interrupted",
   "needs_input",
 ]);
 export type RunState = z.infer<typeof RunStateSchema>;
+
+export const RetryViewSchema = z.object({
+  attempt: z.number().int().positive(),
+  at: z.number(),
+  message: z.string(),
+  type: z.string(),
+  status: z.number().int().optional(),
+});
+export type RetryView = z.infer<typeof RetryViewSchema>;
 
 export const ToolCallStatusSchema = z.enum([
   "pending",
@@ -52,6 +62,16 @@ export const ToolCallViewSchema = z.object({
 });
 export type ToolCallView = z.infer<typeof ToolCallViewSchema>;
 
+export const TurnUserPartSchema = z.object({
+  type: z.literal("user"),
+  id: z.string(),
+  text: z.string(),
+  createdAt: z.number().optional(),
+  queued: z.boolean().optional(),
+  clipped: z.boolean().optional(),
+});
+export type TurnUserPart = z.infer<typeof TurnUserPartSchema>;
+
 export const TurnTextPartSchema = z.object({
   type: z.literal("text"),
   id: z.string(),
@@ -65,11 +85,29 @@ export const TurnToolPartSchema = z.object({
   tool: ToolCallViewSchema,
 });
 
+export const TurnNoticePartSchema = z.object({
+  type: z.literal("notice"),
+  id: z.string(),
+  level: z.enum(["info", "error"]),
+  text: z.string(),
+});
+export type TurnNoticePart = z.infer<typeof TurnNoticePartSchema>;
+
 export const TurnPartSchema = z.discriminatedUnion("type", [
+  TurnUserPartSchema,
   TurnTextPartSchema,
   TurnToolPartSchema,
+  TurnNoticePartSchema,
 ]);
 export type TurnPart = z.infer<typeof TurnPartSchema>;
+
+export const TurnOutlineSchema = z.object({
+  messageID: z.string(),
+  preview: z.string(),
+  startedAt: z.number(),
+  state: RunStateSchema,
+});
+export type TurnOutline = z.infer<typeof TurnOutlineSchema>;
 
 export const TokenUsageViewSchema = z.object({
   input: z.number(),
@@ -103,6 +141,7 @@ export const SessionSummarySchema = z.object({
   directory: z.string(),
   model: z.string().optional(),
   state: RunStateSchema,
+  error: z.string().optional(),
   createdAt: z.number(),
   activityAt: z.number(),
   updatedAt: z.number(),
@@ -112,6 +151,11 @@ export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 export const StartInputSchema = z.object({
   prompt: z.string().min(1).describe("Task for the OpenCode subagent"),
   directory: z.string().min(1).describe("Absolute path of the project directory"),
+  title: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Optional short 2-6 word label for a new session; omit to let OpenCode auto-name it"),
   model: z.string().min(1).optional().describe("provider/model[#variant]; new sessions only"),
   agent: z.string().min(1).optional().describe("Agent for a new session"),
   sessionID: z
@@ -227,7 +271,11 @@ export const StatusDetailOutputSchema = z.object({
   omittedFormCount: z.number().optional(),
   tokens: TokenUsageViewSchema,
   cost: z.number(),
+  retry: RetryViewSchema.optional(),
   error: z.string().nullable(),
+  errorStatus: z.number().int().optional(),
+  turns: z.array(TurnOutlineSchema).optional(),
+  omittedTurnCount: z.number().optional(),
   truncated: z.boolean(),
 });
 export type StatusDetailOutput = z.infer<typeof StatusDetailOutputSchema>;
@@ -285,6 +333,12 @@ export const WaitInputSchema = z.object({
     .optional()
     .describe(`Default 3000, max ${MAX_WAIT_TIMEOUT_SECONDS}`),
   includeDiff: z.boolean().optional().describe("Include file diffs (default true)"),
+  afterRetryAt: z
+    .number()
+    .optional()
+    .describe(
+      "Resume waiting past a stalled retry scheduled at this epoch ms (from a prior retrying wakeup)",
+    ),
 });
 export type WaitInput = z.infer<typeof WaitInputSchema>;
 
@@ -308,7 +362,9 @@ export const WaitOutputSchema = z.object({
   omittedFormCount: z.number().optional(),
   tokens: TokenUsageViewSchema,
   cost: z.number(),
+  retry: RetryViewSchema.optional(),
   error: z.string().nullable(),
+  errorStatus: z.number().int().optional(),
   truncated: z.boolean(),
 });
 export type WaitOutput = z.infer<typeof WaitOutputSchema>;

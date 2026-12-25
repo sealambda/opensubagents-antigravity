@@ -256,6 +256,30 @@ describe("server logging", () => {
     ]);
   });
 
+  it("reports a retrying turn by its status, never by what the provider said", async () => {
+    const server = await connect(fake);
+    const sessionID = fake.addSession(workspace);
+    const messageID = fake.beginTurn(sessionID);
+    const replyID = fake.reply(sessionID, { text: "" });
+    const retry = { attempt: 3, at: 1, message: CANARY, type: CANARY, status: 429 };
+    const listMessages = fake.listMessages;
+    vi.spyOn(fake, "listMessages").mockImplementation((...args) =>
+      listMessages(...args).pipe(
+        Effect.map((messages) =>
+          messages.map((message) => (message.id === replyID ? { ...message, retry } : message)),
+        ),
+      ),
+    );
+
+    await server.call("wait", { sessionID, messageID });
+    await server.close();
+
+    expect(loggedEvents("tool.completed")).toEqual([
+      expect.objectContaining({ state: "retrying", errorStatus: 429 }),
+    ]);
+    expect(stderr.join("\n")).not.toContain(CANARY);
+  });
+
   it.each([ROOT_CONVERSATION_META_KEY, CONVERSATION_META_KEY])(
     "says the host named a conversation in %s",
     async (key) => {

@@ -23,7 +23,11 @@ import {
   MANAGED_BY_KEY,
   MANAGED_BY_VALUE,
   MAX_CALL_TOOL_RESULT_BYTES,
+  MAX_RETRY_TYPE_CHARS,
+  MAX_SESSION_ERROR_CHARS,
   MAX_TOOL_SUMMARY_CHARS,
+  MAX_USER_PART_CHARS,
+  PANE_URI,
   ROOT_CONVERSATION_META_KEY,
   ROOT_CONVERSATION_METADATA_KEY,
 } from "../src/shared/constants.js";
@@ -97,15 +101,38 @@ describe("MCP server", () => {
     }
   });
 
-  it("serves the app card and asks for clipboard access", async () => {
-    const _meta = { ui: { permissions: { clipboardWrite: {} } } };
+  it("serves separate card and side-pane resources with surface-specific host metadata", async () => {
+    const cardMeta = {
+      ui: { permissions: { clipboardWrite: {} }, prefersBorder: true },
+      "com.google.antigravity/ui": { scrollable: false },
+    };
+    const paneMeta = {
+      ui: { permissions: { clipboardWrite: {} }, prefersBorder: false },
+    };
 
     const { resources } = await client.listResources();
-    const { contents } = await client.readResource({ uri: APP_URI });
+    const card = await client.readResource({ uri: APP_URI });
+    const pane = await client.readResource({ uri: PANE_URI });
 
-    expect(resources).toMatchObject([{ uri: APP_URI, _meta }]);
-    expect(contents).toEqual([
-      { uri: APP_URI, mimeType: APP_MIME_TYPE, text: "<!doctype html><title>card</title>", _meta },
+    expect(resources).toMatchObject([
+      { uri: APP_URI, _meta: cardMeta },
+      { uri: PANE_URI, _meta: paneMeta },
+    ]);
+    expect(card.contents).toEqual([
+      {
+        uri: APP_URI,
+        mimeType: APP_MIME_TYPE,
+        text: "<!doctype html><title>card</title>",
+        _meta: cardMeta,
+      },
+    ]);
+    expect(pane.contents).toEqual([
+      {
+        uri: PANE_URI,
+        mimeType: APP_MIME_TYPE,
+        text: "<!doctype html><title>card</title>",
+        _meta: paneMeta,
+      },
     ]);
   });
 
@@ -1373,11 +1400,302 @@ describe("OpenCodeGatewayLive", () => {
       );
 
       expect(messages.map((message) => message.id)).toEqual(["msg_1", "msg_2"]);
-      expect(messages.flatMap((message) => [...message.tools, ...message.parts])).toEqual([]);
+      // Only the prompts, which cost nothing to build.
+      expect(messages.flatMap((message) => message.tools)).toEqual([]);
+      expect(messages.flatMap((message) => message.parts.map((part) => part.type))).toEqual([
+        "user",
+      ]);
     }
     await expect(
       run(getStatus({ sessionID: "ses_1", messageID: "msg_queued" })),
     ).resolves.toMatchObject({ queued: true, tools: [] });
+  });
+
+  const rateLimit = {
+    type: "rate_limit",
+    message: "Provider request failed",
+    status: 429,
+    response: { body: '{"error":"insufficient_quota"}' },
+  };
+
+  const retryingStep = (overrides: Record<string, unknown> = {}) => ({
+    id: "msg_2",
+    type: "assistant",
+    time: { created: 11 },
+    content: [],
+    retry: { attempt: 3, at: 12, error: rateLimit },
+    ...overrides,
+  });
+
+  it("maps prompts, retries, errors and compactions", async () => {
+    stub.messages = [
+      {
+        ...userMessage("msg_1"),
+        text: "p".repeat(MAX_USER_PART_CHARS + 1),
+        metadata: { sentAt: 9 },
+      },
+      retryingStep(),
+      {
+        id: "msg_3",
+        type: "assistant",
+        time: { created: 13, completed: 14 },
+        content: [],
+        finish: "error",
+        error: { type: "auth", message: "Invalid API key", status: 401 },
+      },
+      {
+        id: "msg_4",
+        type: "compaction",
+        time: { created: 15 },
+        status: "running",
+        reason: "auto",
+        summary: "",
+      },
+      {
+        id: "msg_5",
+        type: "compaction",
+        time: { created: 16 },
+        status: "completed",
+        reason: "auto",
+        summary: "s",
+      },
+      {
+        id: "msg_6",
+        type: "compaction",
+        time: { created: 17 },
+        status: "failed",
+        reason: "manual",
+        error: { type: "unknown", message: "no room" },
+      },
+      { id: "msg_7", type: "idle", time: { created: 18 }, outcome: "failed", error: rateLimit },
+    ];
+    const explained = `Provider request failed: ${rateLimit.response.body}`;
+
+    const messages = await use((gateway) => gateway.listMessages("ses_1"));
+
+    expect(messages[0]).toMatchObject({ text: "", sentAt: 9 });
+    expect(messages[0]?.parts).toMatchObject([
+      { type: "user", id: "msg_1", createdAt: 9, clipped: true },
+    ]);
+    expect(messages[1]?.retry).toEqual({
+      attempt: 3,
+      at: 12,
+      message: explained,
+      type: "rate_limit",
+      status: 429,
+    });
+    expect(messages[1]).not.toHaveProperty("completedAt");
+    expect(messages[2]).toMatchObject({
+      error: "Invalid API key",
+      errorStatus: 401,
+      completedAt: 14,
+      finish: "error",
+    });
+    expect(messages.slice(3, 6).flatMap((message) => message.parts)).toEqual([
+      { type: "notice", id: "msg_4", level: "info", text: "Compacting context…" },
+      { type: "notice", id: "msg_5", level: "info", text: "Context compacted" },
+      { type: "notice", id: "msg_6", level: "error", text: "Context compaction failed: no room" },
+    ]);
+    expect(messages[5]).toMatchObject({ compactionStatus: "failed", error: "no room" });
+    expect(messages[6]).toMatchObject({ error: explained, errorStatus: 429 });
+  });
+
+  const newestReads = () =>
+    stub.requests.filter(
+      (seen) => seen.path.endsWith("/message") && seen.query.get("limit") === "1",
+    );
+
+  it("lists an executing session that waits on a retry as retrying, asking no other", async () => {
+    stub.sessions = [
+      inConversation("ses_busy", { time: { created: 1, updated: 2, busy: 3 } }),
+      inConversation("ses_done", { outcome: "failed", time: { created: 1, updated: 2, idle: 3 } }),
+    ];
+    stub.active = { ses_busy: { type: "running" } };
+    stub.messages = [retryingStep()];
+
+    const sessions = await use((gateway) => gateway.listSessions(20, "conv_a"));
+
+    expect(sessions).toMatchObject([
+      {
+        sessionID: "ses_busy",
+        state: "retrying",
+        error: `HTTP 429: Provider request failed: ${rateLimit.response.body}`,
+      },
+      { sessionID: "ses_done", state: "failed" },
+    ]);
+    expect(newestReads().map((seen) => seen.path)).toEqual(["/api/session/ses_busy/message"]);
+    expect(newestReads()[0]?.query.get("order")).toBe("desc");
+  });
+
+  it.each([
+    [
+      "during a retry",
+      retryingStep(),
+      `HTTP 429: Provider request failed: ${rateLimit.response.body}`,
+    ],
+    [
+      "on an error",
+      retryingStep({ retry: undefined, error: { type: "auth", message: "No key", status: 401 } }),
+      "HTTP 401: No key",
+    ],
+    ["on a step that finished in error", retryingStep({ retry: undefined, finish: "error" }), null],
+    [
+      "on a failed compaction",
+      {
+        id: "msg_2",
+        type: "compaction",
+        time: { created: 11 },
+        status: "failed",
+        reason: "auto",
+        error: { type: "unknown", message: "no room" },
+      },
+      "no room",
+    ],
+  ])("lists a session no longer executing that stopped %s as failed", async (_l, newest, error) => {
+    stub.sessions = [inConversation("ses_busy", { time: { created: 1, updated: 2, busy: 3 } })];
+    stub.messages = [newest];
+
+    const [session] = await use((gateway) => gateway.listSessions(20, "conv_a"));
+
+    expect(session).toMatchObject({ state: "failed", activityAt: 11 });
+    expect(session?.error ?? null).toBe(error);
+  });
+
+  it.each([
+    ["another execution has started since", { busy: 50 }, () => [retryingStep()]],
+    ["its newest step has not failed", { busy: 3 }, () => [retryingStep({ retry: undefined })]],
+    ["its newest message is no step", { busy: 3 }, () => [userMessage("msg_3")]],
+  ])("lists a busy session as running when %s", async (_label, time, messages) => {
+    stub.sessions = [inConversation("ses_busy", { time: { created: 1, updated: 2, ...time } })];
+    stub.messages = messages();
+
+    const sessions = await use((gateway) => gateway.listSessions(20, "conv_a"));
+
+    expect(sessions).toMatchObject([{ state: "running" }]);
+  });
+
+  it("makes a retry fit what a result promises", async () => {
+    const error = { type: "t".repeat(500), message: "slow down", status: 429.5 };
+    stub.messages = [
+      userMessage("msg_1"),
+      retryingStep({ retry: { attempt: 0.5, at: 12, error } }),
+    ];
+
+    const [, reply] = await use((gateway) => gateway.listMessages("ses_1"));
+
+    expect(reply?.retry).toEqual({
+      attempt: 1,
+      at: 12,
+      message: "slow down",
+      type: `${"t".repeat(MAX_RETRY_TYPE_CHARS)}…`,
+    });
+  });
+
+  it("cuts a long retry reason in the list", async () => {
+    stub.sessions = [inConversation("ses_busy")];
+    stub.active = { ses_busy: { type: "running" } };
+    const error = { type: "unknown", message: "x".repeat(1_000) };
+    stub.messages = [retryingStep({ retry: { attempt: 1, at: 12, error } })];
+
+    const [session] = await use((gateway) => gateway.listSessions(20, "conv_a"));
+
+    expect(session?.error).toHaveLength(MAX_SESSION_ERROR_CHARS);
+  });
+
+  it.each([
+    ["the step has completed", () => [retryingStep({ time: { created: 11, completed: 12 } })]],
+    ["the newest message is no step", () => [userMessage("msg_3")]],
+  ])("lists an executing session as running once %s", async (_label, messages) => {
+    stub.sessions = [inConversation("ses_busy")];
+    stub.active = { ses_busy: { type: "running" } };
+    stub.messages = messages();
+
+    const sessions = await use((gateway) => gateway.listSessions(20, "conv_a"));
+
+    expect(sessions).toMatchObject([{ state: "running" }]);
+  });
+
+  it("still lists a session whose newest message cannot be read", async () => {
+    stub.sessions = [inConversation("ses_busy")];
+    stub.active = { ses_busy: { type: "running" } };
+    stub.errors["message"] = { status: 500, body: { message: "broken" } };
+
+    const sessions = await use((gateway) => gateway.listSessions(20, "conv_a"));
+
+    expect(sessions).toMatchObject([{ state: "running" }]);
+  });
+
+  it("tells the model about a stalled retry and how to wait past it", async () => {
+    stub.sessions = [sessionInfo("ses_1")];
+    stub.messages = [userMessage("msg_1"), retryingStep()];
+    stub.active = { ses_1: { type: "running" } };
+    const mcp = createMcpServer(layer, appHtml);
+    const client = new Client({ name: "test", version: "0.0.0" });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await mcp.server.connect(serverSide);
+    await client.connect(clientSide);
+    try {
+      const result = CallToolResultSchema.parse(
+        await client.callTool({
+          name: "wait",
+          arguments: { sessionID: "ses_1", messageID: "msg_1", includeDiff: false },
+        }),
+      );
+      const [content] = result.content;
+      const summary = content?.type === "text" ? content.text : "";
+
+      expect(result.structuredContent).toMatchObject({ state: "retrying", errorStatus: 429 });
+      expect(summary).toContain("wait with afterRetryAt: 12 to keep waiting");
+      expect(summary).toContain("Provider retry: attempt 3");
+      expect(summary).toContain("Error (HTTP 429): Provider request failed");
+    } finally {
+      await client.close();
+      await mcp.dispose();
+    }
+  });
+
+  it("creates a session with a cleaned explicit title", async () => {
+    await use((gateway) =>
+      gateway.createSession({
+        directory: workspace,
+        agent: "general",
+        model: { providerID: "p", id: "m" },
+        title: "## Fix **the** parser\nThen the rest",
+        permissions: [],
+        metadata: {},
+      }),
+    );
+
+    expect(stub.requests.at(-1)?.body).toMatchObject({ title: "Fix the parser" });
+  });
+
+  it.each([undefined, " \n ", "## "])(
+    "omits title on session.create for %j so OpenCode auto-names the session",
+    async (title) => {
+      await use((gateway) =>
+        gateway.createSession({
+          directory: workspace,
+          agent: "general",
+          model: { providerID: "p", id: "m" },
+          ...(title === undefined ? {} : { title }),
+          permissions: [],
+          metadata: {},
+        }),
+      );
+
+      expect(stub.requests.at(-1)?.body).not.toHaveProperty("title");
+    },
+  );
+
+  it.each([
+    ["# Review `gateway.ts`", "Review gateway.ts"],
+    ["", "ses_1"],
+  ])("reads the title %j cleanly", async (title, expected) => {
+    stub.sessions = [sessionInfo("ses_1", { title })];
+
+    await expect(use((gateway) => gateway.getSession("ses_1"))).resolves.toMatchObject({
+      title: expected,
+    });
   });
 
   it("reports a session OpenCode does not have as SessionNotFoundError", async () => {
@@ -1494,6 +1812,7 @@ describe("OpenCodeGatewayLive", () => {
         { id: "msg_a2:call_1", name: "edit" },
       ],
       parts: [
+        { type: "user", id: "msg_1" },
         { id: "text:msg_a1:0" },
         { id: "msg_a1:call_1", tool: { name: "read" } },
         { id: "text:msg_a2:0" },
