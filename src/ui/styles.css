@@ -87,11 +87,6 @@
   [data-scroller] {
     scroll-padding-block: 48px;
   }
-
-  nav,
-  [data-scroller] {
-    overscroll-behavior: contain;
-  }
 }
 
 /* Unlayered, so that these win over the utilities. */

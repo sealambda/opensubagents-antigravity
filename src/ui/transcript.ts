@@ -146,6 +146,20 @@ function TextBlock(props: {
   );
 }
 
+/** Slices long Markdown prose to a compact preview without leaving an unclosed code fence. */
+function previewResultText(text: string): string {
+  const cut = text
+    .split("\n")
+    .slice(0, RESULT_PREVIEW_LINES)
+    .join("\n")
+    .slice(0, RESULT_PREVIEW_CHARS)
+    .trimEnd()
+    .toWellFormed();
+  const fences = cut.match(/^[ \t]{0,3}(`{3,}|~{3,})/gm);
+  const openFence = fences && fences.length % 2 === 1 ? fences.at(-1)?.trim() : undefined;
+  return openFence ? `${cut}\n${openFence}\n…` : `${cut}…`;
+}
+
 /** Clamped final assistant result for a settled inline card. */
 export function ResultPreview(props: {
   readonly id: string;
@@ -158,14 +172,15 @@ export function ResultPreview(props: {
   const { id, text, clipped, raw, headingBaseLevel, callbacks } = props;
   const [expanded, setExpanded] = useState(false);
   const long = text.split("\n").length > RESULT_PREVIEW_LINES || text.length > RESULT_PREVIEW_CHARS;
+  const shown = long && !expanded ? previewResultText(text) : text;
   const bodyID = `result-${id}`;
   return h(
     "div",
     { class: "flex min-w-0 flex-col items-start gap-2" },
     h(
       "div",
-      { id: bodyID, class: `min-w-0 w-full ${long && !expanded ? "line-clamp-8" : ""}` },
-      h(TextBlock, { text, clipped, raw, headingBaseLevel, callbacks }),
+      { id: bodyID, class: "min-w-0 w-full" },
+      h(TextBlock, { text: shown, clipped, raw, headingBaseLevel, callbacks }),
     ),
     long
       ? h(

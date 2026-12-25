@@ -581,18 +581,18 @@ describe("markdown", () => {
     const root = newRoot();
     renderInlineCard(
       root,
-      turn({ state: "succeeded", parts: [textPart(source)] }),
+      turn({ state: "running", parts: [textPart(source)] }),
       recordingCallbacks(calls),
     );
-    const region = root.querySelector<HTMLElement>('[aria-label="Result"]');
-    if (!region) throw new Error("No result was rendered");
+    const region = root.querySelector<HTMLElement>('[aria-label="Latest activity"]');
+    if (!region) throw new Error("No activity was rendered");
     return region;
   }
 
   const headings = (root: ParentNode) =>
     [
       ...root.querySelectorAll(
-        '[aria-label="Result"] :is(h1,h2,h3,h4,h5,h6), [aria-label="Transcript"] :is(h1,h2,h3,h4,h5,h6)',
+        '[aria-label="Latest activity"] :is(h1,h2,h3,h4,h5,h6), [aria-label="Result"] :is(h1,h2,h3,h4,h5,h6), [aria-label="Transcript"] :is(h1,h2,h3,h4,h5,h6)',
       ),
     ].map((heading) => heading.tagName);
 
@@ -1040,6 +1040,18 @@ describe("live updates of a turn", () => {
     expect(root.querySelector("[data-scroller]")).toBeNull();
     expect(buttons(root, "Jump to latest")).toHaveLength(0);
   });
+
+  it("keeps narrow side-pane detail out of a phantom scroll container", () => {
+    const root = newRoot();
+    renderPaneTurn(root, turn({ parts: [textPart("one")] }));
+    const detail = root.querySelector<HTMLElement>('[data-view="detail"]');
+    const nav = root.querySelector<HTMLElement>("nav");
+
+    expect(detail?.classList.contains("overflow-x-clip")).toBe(true);
+    expect(detail?.classList.contains("overflow-x-hidden")).toBe(false);
+    expect(detail?.classList.contains("@split:overscroll-contain")).toBe(true);
+    expect(nav?.classList.contains("@split:overscroll-contain")).toBe(true);
+  });
 });
 
 describe("card contents", () => {
@@ -1111,6 +1123,39 @@ describe("card contents", () => {
     expect(root.textContent).toContain("Prompt & usage");
     expect(buttons(root, "Show full result")).toHaveLength(1);
     expect(root.querySelector('[aria-label="Result"]')?.textContent).toContain("Final answer");
+  });
+
+  it("trims long Markdown results until Show full result is clicked, then collapses again", async () => {
+    const body = [
+      "## Summary",
+      "Line 2",
+      "Line 3",
+      "Line 4",
+      "```ts",
+      "const a = 1;",
+      "const b = 2;",
+      "const c = 3;",
+      "const d = 4;",
+      "```",
+      "BOTTOM_SENTINEL",
+    ].join("\n");
+    const root = render({ state: "succeeded", parts: [textPart(body)] });
+    const result = () => root.querySelector('[aria-label="Result"]')?.textContent ?? "";
+
+    expect(result()).toContain("Summary");
+    expect(result()).not.toContain("BOTTOM_SENTINEL");
+    const toggle = button(root, "Show full result");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    toggle.click();
+    await vi.waitFor(() => expect(result()).toContain("BOTTOM_SENTINEL"));
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.textContent).toBe("Show less");
+
+    toggle.click();
+    await vi.waitFor(() => expect(result()).not.toContain("BOTTOM_SENTINEL"));
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toBe("Show full result");
   });
 
   it("shows only the last 3 activity rows while running inline and expands full trace on demand", async () => {

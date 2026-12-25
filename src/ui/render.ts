@@ -993,14 +993,19 @@ export function renderSidePane(
             h(
               "nav",
               // The padding keeps focus outlines inside the box that clips them.
-              { class: "min-h-0 p-3 @split:overflow-y-auto", "aria-label": "Subagent sessions" },
+              {
+                class: "min-h-0 p-3 @split:overflow-y-auto @split:overscroll-contain",
+                "aria-label": "Subagent sessions",
+              },
               sessionGroups(rail, callbacks, options),
             ),
           ),
           h(
             "div",
             {
-              class: `min-w-0 overflow-x-hidden @split:min-h-0 @split:overflow-y-auto ${drilledIn ? "" : "@max-split:hidden"}`,
+              // `overflow-x-clip` keeps `overflow-y: visible` below `@split` so narrow panes scroll
+              // the document cleanly and keep the sticky `‹ Sessions` bar pinned to the viewport.
+              class: `min-w-0 overflow-x-clip @split:min-h-0 @split:overflow-y-auto @split:overscroll-contain ${drilledIn ? "" : "@max-split:hidden"}`,
               "data-view": "detail",
               "data-scroller": "",
             },
